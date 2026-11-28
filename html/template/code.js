@@ -1,142 +1,201 @@
-function createCat(name, categorie) {
-	let catFrame = document.createElement("div");
-	let catTitle = document.createElement("div");
-	catTitle.classList.add("cat-title");
-	catTitle.style.color = categorie["color"];
-	let catTitleText = document.createElement("div");
-	catTitleText.style.display = "flex";
-	catTitleText.innerHTML = name;
+'use strict';
 
-	catTitle.appendChild(catTitleText);
-	if (categorie["description"]) {
-		let catDescription = document.createElement("div");
-		catDescription.innerHTML = categorie["description"];
+(function () {
+	const DATA = JSON.parse(document.getElementById('app-data').textContent);
+	const routers = DATA.routers || {};
+	const config = DATA.config || {};
+	const DEBUG = Boolean(config.debug);
+	const CONCURRENCY = 6; // recherches de favicon simultanées
 
-		catTitle.appendChild(catDescription);
+	const main = document.getElementById('main');
+	const refreshButton = document.getElementById('refresh');
+	const progress = document.getElementById('progress');
+	const cardsById = new Map(); // un routeur peut apparaître dans plusieurs catégories
+	let busy = false;
+
+	/* ---------- utilitaires ---------- */
+
+	function el(tag, className, text) {
+		const node = document.createElement(tag);
+		if (className) node.className = className;
+		if (text !== undefined && text !== null) node.textContent = text;
+		return node;
 	}
-	let catContainer = document.createElement("div");
-	catContainer.classList.add("tile-container");
-	for (let i = 0; i < categorie["routers"].length; i++) {
-		if (categorie["routers"][i] in routersList) {
-			routersList[categorie["routers"][i]]["classed"] = true;
-			catContainer.appendChild(createRouter(categorie["routers"][i], routersList[categorie["routers"][i]]));
+
+	function hashHue(text) {
+		let hash = 0;
+		for (const char of text) hash = (hash * 31 + char.codePointAt(0)) >>> 0;
+		return hash % 360;
+	}
+
+	// couleur de texte lisible (noir ou blanc) sur un fond #rgb / #rrggbb
+	function readableOn(color) {
+		const match = /^#?([\da-f]{3}|[\da-f]{6})$/i.exec(color || '');
+		if (!match) return '#ffffff';
+		const hex = match[1].length === 3 ? match[1].replace(/./g, '$&$&') : match[1];
+		const [r, g, b] = [0, 2, 4]
+			.map((i) => parseInt(hex.slice(i, i + 2), 16) / 255)
+			.map((c) => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4));
+		return 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.179 ? '#111111' : '#ffffff';
+	}
+
+	function displayUrl(url) {
+		try {
+			const parsed = new URL(url);
+			return (parsed.host + parsed.pathname).replace(/\/$/, '');
+		} catch (error) {
+			return url || '';
 		}
-	};
-	catFrame.appendChild(catTitle);
-	catFrame.appendChild(catContainer);
-	return catFrame;
-}
-
-function createRouter(routerNameId, router) {
-	let link = document.createElement("a");
-	link.classList.add("tile");
-	if (router["up"] && router["url"]) {
-		link.href = router["url"];
 	}
-	if (!router["up"] || !router["url"]) {
-		link.classList.add("tile-hs");
-	}
-	link.id = routerNameId;
-	let div = document.createElement("div");
-	div.classList.add("tile-content");
-	let title = document.createElement("h3");
-	title.innerHTML = router["name"];
-	let img = document.createElement("img");
-	img.src = router["favicon"];
-	img.alt = "favicon";
-	img.classList.add("favicon");
-	div.appendChild(title);
-	div.appendChild(img);
-	link.appendChild(div);
-	return link;
-}
 
-function buildPage() {
-	let frame = document.createElement("div");
-	frame.classList.add("tile-container");
-	if (config["enableCategories"]) {
-		let categories = config["categories"]["categories"];
-		Object.keys(categories).forEach((name) => {
-			frame.appendChild(createCat(name, categories[name]));
+	/* ---------- cartes ---------- */
+
+	function setIcon(card, src) {
+		const holder = card.querySelector('.card__icon');
+		const img = el('img');
+		img.alt = '';
+		img.decoding = 'async';
+		// on ne remplace l'initiale qu'une fois l'image chargée (pas d'icône cassée)
+		img.addEventListener('load', () => {
+			holder.querySelectorAll('img').forEach((old) => old.remove());
+			holder.append(img);
+			holder.classList.add('has-image');
 		});
-		let unclassifiedRouter = [];
-		Object.keys(routersList).forEach((routerNameId) => {
-			if (!routersList[routerNameId]["classed"]) {
-				unclassifiedRouter.push(routerNameId);
+		img.src = src;
+	}
+
+	function createCard(id, router) {
+		const linkable = Boolean(router.up && router.url);
+		const card = el(linkable ? 'a' : 'div', 'card');
+		card.dataset.router = id;
+		if (linkable) {
+			card.href = router.url;
+			card.title = router.url;
+		} else {
+			card.classList.add('card--down');
+			card.title = 'Aucun service disponible pour cette route';
+			card.append(el('span', 'card__badge', 'Hors ligne'));
+		}
+
+		const icon = el('span', 'card__icon');
+		const monogram = el('span', 'card__monogram', (router.name || '?').charAt(0).toUpperCase());
+		monogram.style.setProperty('--hue', hashHue(router.name || id));
+		monogram.setAttribute('aria-hidden', 'true');
+		icon.append(monogram);
+		card.append(icon, el('span', 'card__name', router.name), el('span', 'card__host', displayUrl(router.url)));
+		if (router.favicon) setIcon(card, router.favicon);
+
+		if (!cardsById.has(id)) cardsById.set(id, []);
+		cardsById.get(id).push(card);
+		return card;
+	}
+
+	/* ---------- catégories ---------- */
+
+	function createCategory(name, category, ids) {
+		const section = el('section', 'category');
+		if (category.color) {
+			section.style.setProperty('--accent', category.color);
+			section.style.setProperty('--on-accent', readableOn(category.color));
+		}
+		section.style.setProperty('--count', String(Math.max(ids.length, 1)));
+
+		const header = el('header', 'category__header');
+		const badge = el('span', 'category__icon');
+		badge.setAttribute('aria-hidden', 'true');
+		if (category.icon) badge.append(el('i', category.icon));
+		else badge.classList.add('category__icon--dot');
+		const count = el('span', 'category__count', String(ids.length));
+		count.title = `${ids.length} service(s)`;
+		header.append(badge, el('h2', 'category__title', name), count);
+		section.append(header);
+		if (category.description) section.append(el('p', 'category__desc', category.description));
+
+		const grid = el('div', 'cards');
+		ids.forEach((id) => grid.append(createCard(id, routers[id])));
+		if (!ids.length) grid.append(el('p', 'cards__empty', 'Aucun service disponible'));
+		section.append(grid);
+		return section;
+	}
+
+	function buildPage() {
+		if (DATA.error) main.append(el('p', 'alert', DATA.error));
+		const ids = Object.keys(routers);
+		if (!ids.length) {
+			main.append(el('p', 'empty', 'Aucun service à afficher.'));
+			return;
+		}
+		if (!config.enableCategories) {
+			const grid = el('div', 'cards cards--flat');
+			ids.forEach((id) => grid.append(createCard(id, routers[id])));
+			main.append(grid);
+			return;
+		}
+
+		const categories = config.categories || {};
+		const wrapper = el('div', 'categories');
+		const classified = new Set();
+		Object.entries(categories.categories || {}).forEach(([name, category]) => {
+			const members = (category.routers || []).filter((id) => id in routers);
+			members.forEach((id) => classified.add(id));
+			if (members.length || category.showIfNoRouter !== false) {
+				wrapper.append(createCategory(name, category, members));
 			}
 		});
-		config["categories"]["unclassified"]["routers"] = unclassifiedRouter;
-		frame.appendChild(createCat(config["categories"]["unclassified"]["name"], config["categories"]["unclassified"]));
-	} else {
-		Object.keys(routersList).forEach((routerNameId) => {
-			frame.appendChild(createRouter(routerNameId, routersList[routerNameId]));
-		});
-	}
-	document.getElementById("mainFrame").appendChild(frame);
-}
-buildPage();
-
-
-
-function updatefavicon(router, favicon) {
-	if (favicon === null) {
-		return;
-	}
-	document.getElementById(router).querySelector('img').src = favicon;
-}
-
-document.querySelectorAll('.tile-hs').forEach(function(tile) {
-	tile.addEventListener('click', function(event) {
-		event.preventDefault();
-		alert('aucun service disponible pour cette route');
-	});
-});
-
-document.querySelector('.bt-refresh').addEventListener('click', function(event) {
-	document.getElementById('imgrefresh').classList.add('animRotate');
-	//json_decode
-	fetch('reloadAll.php').then(function(response) {
-		document.getElementById('imgrefresh').classList.remove('animRotate');
-		if (!response.ok) {
-			throw new Error('HTTP error, status = ' + response.status);
+		const unclassified = categories.unclassified || {};
+		const others = ids.filter((id) => !classified.has(id));
+		if (others.length || unclassified.showIfNoRouter !== false) {
+			wrapper.append(createCategory(unclassified.name || 'Autres', unclassified, others));
 		}
-		return response.json();
-	}).then(function(json) {
-		if (config['debug']) {
-			console.log('reloadAll.php response:', json);
-		}
-		for (var router in json) {
-			if (json[router].favicon === null || json[router].favicon === "") {
-				continue;
+		main.append(wrapper);
+	}
+
+	/* ---------- favicons ---------- */
+
+	function setBusy(state, done, total) {
+		busy = state;
+		refreshButton.disabled = state;
+		refreshButton.classList.toggle('is-busy', state);
+		progress.hidden = !state;
+		progress.textContent = state ? `Icônes ${done}/${total}` : '';
+	}
+
+	// interroge favicon.php pour chaque routeur, CONCURRENCY requêtes à la fois
+	async function fetchFavicons(ids, force) {
+		if (busy || !ids.length) return;
+		let next = 0;
+		let done = 0;
+		setBusy(true, done, ids.length);
+
+		async function worker() {
+			while (next < ids.length) {
+				const id = ids[next++];
+				const cards = cardsById.get(id) || [];
+				cards.forEach((card) => card.classList.add('is-loading'));
+				try {
+					const response = await fetch(`favicon.php?router=${encodeURIComponent(id)}${force ? '&force=1' : ''}`, { cache: 'no-store' });
+					if (!response.ok) throw new Error(`HTTP ${response.status}`);
+					const json = await response.json();
+					if (DEBUG) console.log('favicon', id, json);
+					if (json.favicon) cards.forEach((card) => setIcon(card, json.favicon));
+				} catch (error) {
+					console.error(`favicon ${id} :`, error);
+				} finally {
+					cards.forEach((card) => card.classList.remove('is-loading'));
+					setBusy(true, ++done, ids.length);
+				}
 			}
-			updatefavicon(router, json[router].favicon);
 		}
-	}).catch(function(error) {
-		document.getElementById('imgrefresh').classList.remove('animRotate');
-		console.error('fetch failed', error);
-	});
-});
 
-// fetch loadEmpty.php
-document.getElementById('imgrefresh').classList.add('animRotate');
-//json_decode
-fetch('loadEmpty.php').then(function(response) {
-	document.getElementById('imgrefresh').classList.remove('animRotate');
-	if (!response.ok) {
-		throw new Error('HTTP error, status = ' + response.status);
+		await Promise.all(Array.from({ length: Math.min(CONCURRENCY, ids.length) }, worker));
+		setBusy(false);
 	}
-	return response.json();
-}).then(function(json) {
-	if (config['debug']) {
-		console.log('loadEmpty.php response:', json);
-	}
-	for (var router in json) {
-		if (json[router].favicon === null || json[router].favicon === "") {
-			continue;
-		}
-		updatefavicon(router, json[router].favicon);
-	}
-}).catch(function(error) {
-	document.getElementById('imgrefresh').classList.remove('animRotate');
-	console.log('fetch failed :', error);
-});
+
+	refreshButton.addEventListener('click', () => {
+		fetchFavicons(Object.keys(routers).filter((id) => routers[id].up), true);
+	});
+
+	if (DEBUG) console.log('routers', routers);
+	buildPage();
+	fetchFavicons(Object.keys(routers).filter((id) => routers[id].faviconPending), false);
+})();

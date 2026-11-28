@@ -7,18 +7,28 @@ The site retrieves information from Traefik via its API and displays it in a tab
 - If a service has an IPWhitelist middleware, the site will check if the client's IP address is authorized to access the service; if not, the link will not be displayed.
 - If you have configured a health check for your services, the link box will appear red if the service is down, making it easy to identify non-functional services.
 
-For routers meeting the above conditions, a block with the service's name will be displayed, allowing users to access it. The site will load and display the icon for each service within its respective block, if available.
+For routers meeting the above conditions, a card with the service's name will be displayed, allowing users to access it. The site will load and display the icon (favicon) of each service within its card, if available; otherwise the card shows the service's initial.
+
+## How favicons are found
+
+The link is built from the Traefik rule, but the service behind it may redirect (`https://wireguard.example.com` → `/login`), live under a path prefix, check the `Host` header, or only declare its icon in a web manifest. For each router the favicon module:
+
+1. loads the service page from the **backend server** reported by the Traefik API, sending the same headers as Traefik (`Host`, `X-Forwarded-*`), which bypasses authentication middlewares and IP allow lists; if that fails, it loads the **public URL** through Traefik itself (connecting to the host of `apiUrl` on the entrypoint port);
+2. follows redirects (HTTP 3xx, `<meta refresh>`, simple JavaScript redirects). A redirect to the public URL is mapped back to the backend; a redirect to another domain (SSO portal…) is not followed, so the portal's icon is never used;
+3. tries every candidate by preference: `<link rel="icon">` (SVG first, then the most suitable size), `apple-touch-icon`, web manifest icons, then `favicon.ico` / `favicon.svg` / `favicon.png`. A response is kept only if its content really is an image (SPAs often answer `index.html` for `/favicon.ico`).
+
+Icons are searched in the background (several in parallel) and stored in `html/cache/` (this folder must be writable). When no icon is found, the search is not retried for 24 hours, except with the refresh button.
 
 if your browser is in dark mode, the site will automatically switch to a dark theme.
 
 ![menu](https://github.com/vampi62/traefik-web-homepage/blob/main/menu.PNG)
 
-The site also supports categorizing routers, allowing you to group routers by type. For example, you can group routers into categories like "Media," "Home Automation," or "Productivity." Each category will have its own color and icon, making it easy to identify routers at a glance.
+The site also supports categorizing routers, allowing you to group routers by type. For example, you can group routers into categories like "Media," "Home Automation," or "Productivity." Each category is displayed as a panel containing its cards, with its own color and icon, making it easy to identify routers at a glance. Category icons are [Font Awesome](https://fontawesome.com/search?ic=free) classes (e.g. `fas fa-home`), loaded from cdnjs in `template/index.html` (replace that link with a local copy if the page must not depend on a CDN).
 
 ![menu](https://github.com/vampi62/traefik-web-homepage/blob/main/menuCat.PNG)
 
-An arrow icon in the top-left corner allows you to refresh all service icons.
-the first time you access the site, it will take a few seconds to load all the icons. After that, the site will cache the icons, making subsequent loads faster.
+The refresh button in the top-right corner searches all service icons again.
+The first time you access the site, icons appear progressively while they are being searched. After that, they are served from the cache.
 
 **Note:** This application only supports routes of type `Host`, `ClientIP`, `PathPrefix`, and `Query`, without additional complex conditions. Examples of valid routes include:
 - ``Host(`service1.yourDNS.net`)``
@@ -173,10 +183,11 @@ In the `config.json` file, configure the following options:
       - **color**: The color to use for this category.
       - **icon**: The icon to use for this category.
       - **showIfNoRouter**: Whether to display this category if no routers are available.
-      - **routers**: A list of routers that belong to this category.
-- **debug**: This option enables or disables debug mode. When enabled, additional information will be displayed in the console.
+      - **description** (optional): A short text displayed under the category title.
+      - **routers**: A list of routers that belong to this category, as `<type>-<router name>` (e.g. `http-jeedom@docker`, `tcp-dsm-websecure@file`).
+- **debug**: This option enables or disables debug mode. When enabled, additional information will be displayed in the browser console.
   - **enabled**: Set this to `true` to enable debug mode.
-  - **service**: This option specifies a service to debug. If set, only information about this service will be displayed.
+  - **router**: The router to debug (e.g. `jeedom@docker`): its middleware checks and every request made by the favicon search are written to the PHP error log (`docker logs webmenu`).
 
 ## Docker Deployment
 
@@ -205,7 +216,7 @@ add to other network if needed:
 
 ```bash
 sudo docker network connect otherNetwork webmenu \  # Replace with your other network
-```bash
+```
 
 
 ### Notes on Docker Configuration:

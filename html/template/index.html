@@ -1,19 +1,29 @@
 <!DOCTYPE html>
-<html>
+<html lang="fr">
 
 <head>
-	<title>menu navigation</title>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<meta name="color-scheme" content="light dark">
+	<title>Menu navigation</title>
+	<!-- icônes des catégories (classes "fas fa-..." de config.json) ; remplacer par une copie locale pour ne pas dépendre du CDN -->
+	<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.7.2/css/all.min.css" referrerpolicy="no-referrer">
 	<link rel="stylesheet" href="template/style.css">
 </head>
 
 <body>
-	<a class="bt-refresh">
-		<img id="imgrefresh" src='cache/refresh.png' style='width: 32px; height: 32px;'>
-	</a>
-	<h1 style="text-align: center;">menu navigation</h1>
-	<div id="mainFrame">
-
-	</div>
+	<header class="topbar">
+		<h1 class="topbar__title">Menu navigation</h1>
+		<span id="progress" class="topbar__progress" role="status" hidden></span>
+		<button id="refresh" class="icon-button" type="button" title="Rechercher à nouveau toutes les icônes" aria-label="Rechercher à nouveau toutes les icônes">
+			<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+				<path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8" />
+				<path d="M21 3v5h-5" />
+			</svg>
+		</button>
+	</header>
+	<main id="main" class="main"></main>
+	<!-- APP_DATA -->
 	<script src="template/code.js"></script>
 </body>
 </html>
