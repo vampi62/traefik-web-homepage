@@ -1,5 +1,14 @@
 {
     "apiUrl": "http://traefik:8080/api/",
+    "cacheDir": "/var/cache/webmenu",
+    "trustedProxies": [
+        "127.0.0.0/8",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "::1/128",
+        "fc00::/7"
+    ],
     "entryPointName": {
         "http": "web",
         "https": "websecure"
@@ -31,7 +40,12 @@
             "provider": [
             ],
             "router": [
-                "mqtt@docker"
+                "mqtt@docker",
+                "mailu-smtp@docker",
+                "mailu-imaps@docker",
+                "mailu-pop3s@docker",
+                "mailu-smtps@docker",
+                "mailu-submission@docker"
             ]
         },
         "ignoreMiddleware": [

@@ -36,6 +36,9 @@ if (!$force && ($cached !== null || FavIcon::hasRecentMiss($name))) {
 if (!$route->getLinkInfo()["up"]) {
 	reply(200, ["favicon" => $cached]); // service arrêté : rien à interroger
 }
+if (!FavIcon::isCacheWritable()) {
+	reply(503, ["favicon" => $cached, "error" => "cache non accessible en écriture : " . FavIcon::getCacheDir()]);
+}
 
 $favIcon = new FavIcon($route->getFaviconTarget(), $name, $traefik->getHost(), $route->isDebug());
 // en cas d'échec d'un rafraîchissement, on conserve l'ancienne icône

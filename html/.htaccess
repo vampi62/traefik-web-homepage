@@ -1,0 +1,4 @@
+# Fichiers internes non accessibles depuis le web (config.json contient l'URL de l'API Traefik)
+<FilesMatch "^(config\.json|\.htaccess)$">
+	Require all denied
+</FilesMatch>

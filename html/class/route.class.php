@@ -7,7 +7,6 @@ class Route {
 	private array $_configIgnoreMiddlewarelist = array();
 	private string $_routerUrl = "";
 	private bool $_debugModule = false;
-	private array $_tempUrl = array(); // temp url in the build function (_checkRules and _checkCondition) and compiled in buildLinkURL
 	private bool $_serviceIsUp = false; // validate with function checkIfServiceIsUp, return if the service is up in traefik
 	private string $_backendUrl = ""; // url du premier serveur UP du service
 	private bool $_passHostHeader = true;
@@ -19,18 +18,18 @@ class Route {
 
 
 	// build object
-	public function __construct(string $type, array $route, array $traefikMiddlewarelist, array $configIgnoreMiddlewarelist, bool $debugModule) {
+	public function __construct(string $type, array $route, array $traefikMiddlewarelist, array $configIgnoreMiddlewarelist, string $clientIp, bool $debugModule) {
 		$this->_type = $type;
 		$this->_route = $route;
 		$this->_traefikMiddlewarelist = $traefikMiddlewarelist;
 		$this->_configIgnoreMiddlewarelist = $configIgnoreMiddlewarelist;
+		$this->_clientIp = $clientIp;
 		$this->_debugModule = $debugModule;
-		$this->_clientIp = $this->_getIpAddress();
 	}
 
 	public function __destruct() {
 		if ($this->_debugModule) {
-			error_log("log for router " . $this->_route['name'] . " : " . json_encode($this->_logMessage));
+			error_log("log for router " . $this->_route['name'] . " (client " . $this->_clientIp . ") : " . json_encode($this->_logMessage));
 		}
 	}
 
@@ -42,140 +41,6 @@ class Route {
 		return $this->_debugModule;
 	}
 
-	private function _getIpAddress(): string {
-		// Traefik réécrit X-Forwarded-For : le premier élément est le client.
-		// L'en-tête Client-IP n'est pas filtré par Traefik (falsifiable), il est ignoré.
-		if (!empty($_SERVER['HTTP_X_FORWARDED_FOR'])) {
-			return trim(explode(',', $_SERVER['HTTP_X_FORWARDED_FOR'])[0]);
-		}
-		return $_SERVER['REMOTE_ADDR'] ?? '';
-	}
-
-	// IPv4 et IPv6, avec ou sans masque CIDR
-	private function _ipInRange(string $ip, string $range): bool {
-		[$subnet, $bits] = array_pad(explode('/', trim($range), 2), 2, null);
-		$ipBin = @inet_pton($ip);
-		$subnetBin = @inet_pton($subnet);
-		if ($ipBin !== false && strlen($ipBin) === 16 && strlen((string) $subnetBin) === 4
-			&& str_starts_with($ipBin, str_repeat("\0", 10) . "\xff\xff")) {
-			$ipBin = substr($ipBin, 12); // IPv4 mappée en IPv6 (::ffff:a.b.c.d)
-		}
-		if ($ipBin === false || $subnetBin === false || strlen($ipBin) !== strlen($subnetBin)) {
-			return false;
-		}
-		$bits = $bits === null ? strlen($ipBin) * 8 : max(0, min((int) $bits, strlen($ipBin) * 8));
-		$bytes = intdiv($bits, 8);
-		if (strncmp($ipBin, $subnetBin, $bytes) !== 0) {
-			return false;
-		}
-		if ($bits % 8 === 0) {
-			return true;
-		}
-		$mask = chr((0xFF << (8 - $bits % 8)) & 0xFF);
-		return ($ipBin[$bytes] & $mask) === ($subnetBin[$bytes] & $mask);
-	}
-
-	private function _parseRule($rule, $step = 0): array {
-		$rule = trim($rule);
-		// Gérer les parenthèses externes
-		if ($step != 0 && $rule[0] === '(' && $rule[strlen($rule) - 1] === ')' && $rule[strlen($rule) - 2] !== '`') {
-			$rule = substr($rule, 1, -1);
-		}
-		$tokens = [];
-		$level = 0;
-		$current = '';
-		// Parcourir la chaîne caractère par caractère
-		for ($i = 0; $i < strlen($rule); $i++) {
-			$char = $rule[$i];
-			if ($char === '(') {
-				$level++;
-			} elseif ($char === ')') {
-				$level--;
-			}
-			// Détecter les "and" et "or" au niveau le plus externe
-			if ($level === 0 && ($i < strlen($rule) - 1)) {
-				if ($rule[$i] === '&' && $rule[$i + 1] === '&') {
-					$tokens[] = trim($current);
-					$tokens[] = 'and';
-					$current = '';
-					$i++;
-					continue;
-				} elseif ($rule[$i] === '|' && $rule[$i + 1] === '|') {
-					$tokens[] = trim($current);
-					$tokens[] = 'or';
-					$current = '';
-					$i++;
-					continue;
-				}
-			}
-			$current .= $char;
-		}
-		// Ajouter la dernière condition après la boucle
-		if (!empty($current)) {
-			$tokens[] = trim($current);
-		}
-		if (count($tokens) === 1) {
-			return $tokens;
-		}
-		// Parcourir les tokens et appeler récursivement parseRule
-		$result = [];
-		for ($i = 0; $i < count($tokens); $i++) {
-			if ($tokens[$i] === 'and' || $tokens[$i] === 'or') {
-				$result[] = $tokens[$i];
-			} else {
-				$result[] = $this->_parseRule($tokens[$i], $step + 1);
-			}
-		}
-		// Simplifier le tableau si nécessaire
-		return $result;
-	}
-
-	private function _checkCondition(string $condition): bool {
-		if (strpos($condition, 'HostSNI')  !== false) {
-			$this->_tempUrl['host'] = preg_replace('/HostSNI\(`(.*)`\)/', '$1', $condition);
-			return true;
-		} elseif (strpos($condition, 'Host') !== false) {
-			$this->_tempUrl['host'] = preg_replace('/Host\(`(.*)`\)/', '$1', $condition);
-			return true;
-		} elseif (strpos($condition, 'ClientIP') !== false) {
-			return $this->_ipInRange($this->_clientIp, preg_replace('/ClientIP\(`(.*)`\)/', '$1', $condition));
-		} elseif (strpos($condition, 'PathPrefix') !== false) {
-			$this->_tempUrl['path'] = preg_replace('/PathPrefix\(`(.*)`\)/', '$1', $condition);
-			return true;
-		} elseif (strpos($condition, 'Path') !== false) {
-			$this->_tempUrl['path'] = preg_replace('/Path\(`(.*)`\)/', '$1', $condition);
-			return true;
-		} elseif (strpos($condition, 'Query') !== false) {
-			// exemple : Query(`mobile`, `true`) => $this->_tempUrl['query'] = 'mobile=true'
-			$this->_tempUrl['query'] = preg_replace('/Query\(`(.*)`, `(.*)`\)/', '$1=$2', $condition);
-			return true;
-		}
-		return false;
-	}
-
-	private function _checkRules($rule): bool {
-		$result = false;
-		foreach ($rule as $condition) {
-			if (is_array($condition)) {
-				$result = $this->_checkRules($condition);
-			} else {
-				if ($condition == 'and') {
-					if (!$result) {
-						$this->_tempUrl = [];
-						continue;
-					}
-				} elseif ($condition == 'or') {
-					if ($result) {
-						break;
-					}
-				} else {
-					$result = $this->_checkCondition($condition);
-				}
-			}
-		}
-		return $result;
-	}
-
 	// un nom sans "@provider" désigne un objet du même provider que son parent
 	private static function _qualifyName(string $name, string $provider): string {
 		return ($name === '' || str_contains($name, '@') || $provider === '') ? $name : $name . '@' . $provider;
@@ -185,27 +50,28 @@ class Route {
 		return $this->_traefikMiddlewarelist[$name] ?? $this->_traefikMiddlewarelist[self::_qualifyName($name, $provider)] ?? null;
 	}
 
+	private function _log(string $middleware, bool $result, string $message): bool {
+		$this->_logMessage["middleware"][$middleware] = ["result" => $result, "message" => "middleware '" . $middleware . "' " . $message];
+		return $result;
+	}
+
 	private function _searchMiddleware(string $searchMiddle, string $provider): bool {
 		$middle = $this->_findMiddleware($searchMiddle, $provider);
 		if ($middle === null) {
-			$this->_logMessage["middleware"][$searchMiddle] = ["result" => false, "message" => "middleware '" . $searchMiddle . "' not found"];
-			return false;
+			return $this->_log($searchMiddle, false, "not found");
 		}
 		$fullName = $middle['name'] ?? self::_qualifyName($searchMiddle, $provider);
 		if (in_array($searchMiddle, $this->_configIgnoreMiddlewarelist, true) || in_array($fullName, $this->_configIgnoreMiddlewarelist, true)) {
-			$this->_logMessage["middleware"][$searchMiddle] = ["result" => false, "message" => "middleware '" . $searchMiddle . "' in ignore list"];
-			return false;
+			return $this->_log($searchMiddle, false, "in ignore list");
 		}
 		switch ($middle["type"] ?? '') {
 			case "chain":
 				if (!is_array($middle['chain']['middlewares'] ?? null)) {
-					$this->_logMessage["middleware"][$searchMiddle] = ["result" => false, "message" => "middleware '" . $searchMiddle . "' in error"];
-					return false;
+					return $this->_log($searchMiddle, false, "in error");
 				}
 				foreach ($middle['chain']['middlewares'] as $middleware) {
 					if (!$this->_searchMiddleware($middleware, $middle['provider'] ?? $provider)) {
-						$this->_logMessage["middleware"][$searchMiddle] = ["result" => false, "message" => "middleware '" . $searchMiddle . "' stoped"];
-						return false;
+						return $this->_log($searchMiddle, false, "stoped");
 					}
 				}
 				break;
@@ -213,26 +79,16 @@ class Route {
 			case "ipwhitelist":
 				$ranges = $middle[$middle["type"] === "ipallowlist" ? 'ipAllowList' : 'ipWhiteList']['sourceRange'] ?? null;
 				if (!is_array($ranges)) {
-					$this->_logMessage["middleware"][$searchMiddle] = ["result" => false, "message" => "middleware '" . $searchMiddle . "' in error"];
-					return false;
+					return $this->_log($searchMiddle, false, "in error");
 				}
-				$allowed = false;
-				foreach ($ranges as $range) {
-					if ($this->_ipInRange($this->_clientIp, $range)) {
-						$allowed = true;
-						break;
-					}
-				}
-				if (!$allowed) {
-					$this->_logMessage["middleware"][$searchMiddle] = ["result" => false, "message" => "middleware '" . $searchMiddle . "' ip not match"];
-					return false;
+				if (!Network::inList($this->_clientIp, $ranges)) {
+					return $this->_log($searchMiddle, false, "ip not match");
 				}
 				break;
 			default:
 				break;
 		}
-		$this->_logMessage["middleware"][$searchMiddle] = ["result" => true, "message" => "middleware '" . $searchMiddle . "' finish"];
-		return true;
+		return $this->_log($searchMiddle, true, "finish");
 	}
 
 	public function checkIfUserIsPermit(): bool {
@@ -255,25 +111,18 @@ class Route {
 	}
 
 	private function _resolveBackend(Traefik $traefik, string $serviceName, int $depth = 0): string {
-		if ($serviceName === '' || $depth > 3) {
-			return '';
-		}
-		$service = $traefik->getService($this->_type, $serviceName);
+		$service = ($serviceName === '' || $depth > 3) ? null : $traefik->getService($this->_type, $serviceName);
 		if ($service === null) {
 			return '';
 		}
 		if (isset($service['loadBalancer'])) {
 			$this->_passHostHeader = (bool) ($service['loadBalancer']['passHostHeader'] ?? true);
-			if (!empty($service['serverStatus'])) {
-				foreach ($service['serverStatus'] as $server => $status) {
-					if ($status === 'UP') {
-						return $this->_normalizeBackend((string) $server);
-					}
-				}
-				return '';
+			if (empty($service['serverStatus'])) {
+				$server = $service['loadBalancer']['servers'][0] ?? [];
+				return $this->_normalizeBackend((string) ($server['url'] ?? $server['address'] ?? ''));
 			}
-			$server = $service['loadBalancer']['servers'][0] ?? [];
-			return $this->_normalizeBackend((string) ($server['url'] ?? $server['address'] ?? ''));
+			$upServers = array_keys($service['serverStatus'], 'UP', true);
+			return $this->_normalizeBackend((string) ($upServers[0] ?? ''));
 		}
 		$children = match (true) {
 			isset($service['weighted']) => array_column($service['weighted']['services'] ?? [], 'name'),
@@ -302,20 +151,15 @@ class Route {
 		return preg_match('/:(\d+)(?:\/\w+)?$/', $address, $m) ? (int) $m[1] : null;
 	}
 
+	// construit le lien à partir de la règle ; false si le client ne peut pas atteindre ce routeur
 	public function buildLinkURL(array $entrypointsList, array $entrypointName): bool {
-		// separe les conditon en prenant en compte les parenthèses et genere un tableau
-		// exemple 1 : "(Host(`example.com`) && QueryRegexp(`mobile`, `^(true|yes)$`) && ClientIP(`192.168.1.0/24`)) || (Host(`example.com`) && Path(`/products`))"
-		// resultat 1 : rule = [["Host(`example.com`)","and","QueryRegexp(`mobile`, `^(true|yes)$`)","and","ClientIP(`192.168.1.0/24`)"],"or",["Host(`example.com`)","and","Path(`/products`)"]]
-		// exemple 2 : "(Host(`example.com`) && (QueryRegexp(`mobile`, `^(true|yes)$`) || QueryRegexp(`desktop`, `^(true|yes)$`)) && ClientIP(`192.168.1.0/24`)) || (Host(`example.com`) && Path(`/products`))"
-		// resultat 2 : rule = [["Host(`example.com`)","and",["QueryRegexp(`mobile`, `^(true|yes)$`)","or","QueryRegexp(`desktop`, `^(true|yes)$`)"],"and","ClientIP(`192.168.1.0/24`)"],"or",["Host(`example.com`)","and","Path(`/products`)"]]
-		$parsedRule = $this->_parseRule($this->_route['rule'] ?? '');
-		// parcourir le tableau pour construire l'url
-		if (!$this->_checkRules($parsedRule)) {
+		$parts = TraefikRule::evaluate((string) ($this->_route['rule'] ?? ''), $this->_clientIp);
+		if ($parts === null) {
 			return false;
 		}
 		$url = (isset($this->_route['tls']) ? 'https://' : 'http://');
 		// si pas de host, on prend le nom de domaine de la session
-		$url .= $this->_tempUrl['host'] ?? ($_SERVER['HTTP_HOST'] ?? 'localhost');
+		$url .= $parts['host'] ?? ($_SERVER['HTTP_HOST'] ?? 'localhost');
 		// ports d'écoute de Traefik pour les ports publics standards (utilisés pour joindre le service via Traefik)
 		foreach (['http' => 80, 'https' => 443] as $scheme => $publicPort) {
 			$port = self::_addressPort($entrypointsList[$entrypointName[$scheme] ?? '']['address'] ?? '');
@@ -335,12 +179,12 @@ class Route {
 				}
 			}
 		}
-		if (isset($this->_tempUrl['path'])) {
-			$url .= $this->_tempUrl['path'];
-			$this->_internalUrlPath = $this->_tempUrl['path'];
+		if (isset($parts['path'])) {
+			$url .= $parts['path'];
+			$this->_internalUrlPath = $parts['path'];
 		}
-		if (isset($this->_tempUrl['query'])) {
-			$url .= '?' . $this->_tempUrl['query'];
+		if (!empty($parts['query'])) {
+			$url .= '?' . implode('&', $parts['query']);
 		}
 		$this->_routerUrl = $url;
 		return true;
@@ -370,19 +214,14 @@ class Route {
 		}
 		$path = rtrim($this->_internalUrlPath, '/') . '/';
 		foreach ($this->_effectiveMiddlewares($this->_route['middlewares'] ?? [], $this->_route['provider'] ?? '') as $middleware) {
-			switch ($middleware['type'] ?? '') {
-				case 'stripprefix':
-					foreach ($middleware['stripPrefix']['prefixes'] ?? [] as $prefix) {
-						if (str_starts_with($path, rtrim($prefix, '/') . '/')) {
-							return true;
-						}
-					}
-					break;
-				case 'stripprefixregex':
-				case 'replacepath':
-				case 'replacepathregex':
-				case 'addprefix':
-					return null;
+			$type = $middleware['type'] ?? '';
+			if (in_array($type, ['stripprefixregex', 'replacepath', 'replacepathregex', 'addprefix'], true)) {
+				return null;
+			}
+			foreach ($type === 'stripprefix' ? $middleware['stripPrefix']['prefixes'] ?? [] : [] as $prefix) {
+				if (str_starts_with($path, rtrim($prefix, '/') . '/')) {
+					return true;
+				}
 			}
 		}
 		return false;

@@ -10,6 +10,8 @@
 	const main = document.getElementById('main');
 	const refreshButton = document.getElementById('refresh');
 	const progress = document.getElementById('progress');
+	const search = document.getElementById('search');
+	const noResults = document.createElement('p');
 	const cardsById = new Map(); // un routeur peut apparaître dans plusieurs catégories
 	let busy = false;
 
@@ -37,6 +39,11 @@
 			.map((i) => parseInt(hex.slice(i, i + 2), 16) / 255)
 			.map((c) => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4));
 		return 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.179 ? '#111111' : '#ffffff';
+	}
+
+	// texte comparable : minuscules, sans accents
+	function normalize(text) {
+		return String(text || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
 	}
 
 	function displayUrl(url) {
@@ -68,6 +75,7 @@
 		const linkable = Boolean(router.up && router.url);
 		const card = el(linkable ? 'a' : 'div', 'card');
 		card.dataset.router = id;
+		card.dataset.search = normalize(`${router.name} ${displayUrl(router.url)}`);
 		if (linkable) {
 			card.href = router.url;
 			card.title = router.url;
@@ -82,7 +90,7 @@
 		monogram.style.setProperty('--hue', hashHue(router.name || id));
 		monogram.setAttribute('aria-hidden', 'true');
 		icon.append(monogram);
-		card.append(icon, el('span', 'card__name', router.name), el('span', 'card__host', displayUrl(router.url)));
+		card.append(icon, el('span', 'card__name', router.name));
 		if (router.favicon) setIcon(card, router.favicon);
 
 		if (!cardsById.has(id)) cardsById.set(id, []);
@@ -119,7 +127,11 @@
 	}
 
 	function buildPage() {
-		if (DATA.error) main.append(el('p', 'alert', DATA.error));
+		(DATA.errors || []).forEach((message) => main.append(el('p', 'alert', message)));
+		noResults.className = 'empty';
+		noResults.textContent = 'Aucun service ne correspond à la recherche.';
+		noResults.hidden = true;
+		main.append(noResults);
 		const ids = Object.keys(routers);
 		if (!ids.length) {
 			main.append(el('p', 'empty', 'Aucun service à afficher.'));
@@ -149,6 +161,49 @@
 		}
 		main.append(wrapper);
 	}
+
+	/* ---------- recherche ---------- */
+
+	// masque les cartes qui ne contiennent pas tous les mots saisis, et les catégories vides
+	function applyFilter() {
+		const terms = normalize(search.value).split(/\s+/).filter(Boolean);
+		let visible = 0;
+		main.querySelectorAll('.card').forEach((card) => {
+			card.hidden = !terms.every((term) => card.dataset.search.includes(term));
+			if (!card.hidden) visible++;
+		});
+		main.querySelectorAll('.category').forEach((section) => {
+			const cards = section.querySelectorAll('.card');
+			const shown = section.querySelectorAll('.card:not([hidden])').length;
+			section.hidden = terms.length > 0 && shown === 0;
+			// le panneau se redimensionne sur les cartes affichées
+			section.style.setProperty('--count', String(Math.max(terms.length ? shown : cards.length, 1)));
+			section.querySelector('.category__count').textContent = terms.length ? `${shown}/${cards.length}` : String(cards.length);
+		});
+		noResults.hidden = !(terms.length && visible === 0);
+	}
+
+	search.addEventListener('input', applyFilter);
+	search.addEventListener('keydown', (event) => {
+		if (event.key === 'Escape') {
+			search.value = '';
+			applyFilter();
+			search.blur();
+		} else if (event.key === 'Enter') {
+			// ouvre le premier service affiché (Ctrl/Cmd + Entrée : nouvel onglet)
+			const first = main.querySelector('a.card:not([hidden])');
+			if (!first) return;
+			if (event.ctrlKey || event.metaKey) window.open(first.href, '_blank', 'noopener');
+			else window.location.href = first.href;
+		}
+	});
+	document.addEventListener('keydown', (event) => {
+		const typing = event.target instanceof HTMLElement && event.target.matches('input, textarea, select, [contenteditable]');
+		if (event.key === '/' && !typing && !event.ctrlKey && !event.metaKey && !event.altKey) {
+			event.preventDefault();
+			search.focus();
+		}
+	});
 
 	/* ---------- favicons ---------- */
 
@@ -197,5 +252,11 @@
 
 	if (DEBUG) console.log('routers', routers);
 	buildPage();
+	// recherche pré-remplie depuis l'URL (?q=...), utilisable comme moteur de recherche du navigateur
+	const initialQuery = new URLSearchParams(window.location.search).get('q');
+	if (initialQuery) {
+		search.value = initialQuery;
+		applyFilter();
+	}
 	fetchFavicons(Object.keys(routers).filter((id) => routers[id].faviconPending), false);
 })();

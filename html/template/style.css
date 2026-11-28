@@ -44,6 +44,11 @@
 	box-sizing: border-box;
 }
 
+/* les règles "display" des composants ne doivent pas annuler l'attribut hidden (filtre de recherche) */
+[hidden] {
+	display: none !important;
+}
+
 body {
 	margin: 0;
 	min-height: 100vh;
@@ -67,10 +72,87 @@ body {
 }
 
 .topbar__title {
-	flex: 1;
 	margin: 0;
 	font-size: 1.2rem;
 	font-weight: 650;
+	white-space: nowrap;
+}
+
+/* ---------- recherche ---------- */
+
+.search {
+	position: relative;
+	flex: 1;
+	display: flex;
+	align-items: center;
+	max-width: 420px;
+	margin-left: auto;
+	color: var(--muted);
+}
+
+.search__icon {
+	position: absolute;
+	left: 12px;
+	pointer-events: none;
+}
+
+.search__input {
+	width: 100%;
+	height: 40px;
+	padding: 0 36px 0 36px;
+	border: 1px solid var(--border);
+	border-radius: 10px;
+	background: var(--surface);
+	color: var(--text);
+	font: inherit;
+	font-size: .92rem;
+}
+
+.search__input::placeholder {
+	color: var(--muted);
+}
+
+.search__input:focus {
+	border-color: var(--accent);
+	outline: 2px solid color-mix(in srgb, var(--accent) 30%, transparent);
+	outline-offset: 0;
+}
+
+.search__hint {
+	position: absolute;
+	right: 10px;
+	padding: 0 6px;
+	border: 1px solid var(--border);
+	border-radius: 5px;
+	font-family: inherit;
+	font-size: .75rem;
+	line-height: 1.5;
+	pointer-events: none;
+}
+
+.search__input:focus ~ .search__hint,
+.search__input:not(:placeholder-shown) ~ .search__hint {
+	display: none;
+}
+
+@media (max-width: 560px) {
+	.topbar {
+		flex-wrap: wrap;
+	}
+
+	.topbar__title {
+		flex: 1;
+	}
+
+	.search {
+		order: 3;
+		flex-basis: 100%;
+		max-width: none;
+	}
+
+	.search__hint {
+		display: none;
+	}
 }
 
 .topbar__progress {
@@ -233,6 +315,17 @@ body {
 
 .cards--flat {
 	grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+}
+
+/* sans catégories, les cartes sont posées sur le fond de page : on les détache */
+.cards--flat .card:not(.card--down) {
+	border-color: var(--border);
+	background: var(--surface);
+	box-shadow: var(--shadow);
+}
+
+.cards--flat a.card:hover {
+	background: var(--card-hover);
 }
 
 .cards__empty {

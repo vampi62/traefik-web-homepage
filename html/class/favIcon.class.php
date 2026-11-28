@@ -22,15 +22,18 @@
  *     icônes du manifest web, puis favicon.ico / .svg / .png. Une réponse n'est
  *     retenue que si son contenu est réellement une image (détection par
  *     signature : les SPA renvoient souvent leur index.html en 200).
- *  4. L'icône est enregistrée dans cache/ avec sa vraie extension. Si rien n'est
- *     trouvé, un marqueur évite de relancer la recherche à chaque affichage
+ *  4. L'icône est enregistrée dans le dossier de cache (config "cacheDir", hors de
+ *     la racine web) avec sa vraie extension, puis servie par icon.php. Si rien
+ *     n'est trouvé, un marqueur évite de relancer la recherche à chaque affichage
  *     pendant MISS_TTL secondes (le bouton de rafraîchissement force la recherche).
  */
 class FavIcon {
 
-	const CACHE_DIR = __DIR__ . '/../cache/';
-	const CACHE_URL = 'cache/';
-	const IMAGE_TYPES = ['svg', 'png', 'ico', 'gif', 'jpg', 'webp', 'avif', 'bmp'];
+	const DEFAULT_CACHE_DIR = '/var/cache/webmenu';
+	const IMAGE_TYPES = [
+		'svg' => 'image/svg+xml', 'png' => 'image/png', 'ico' => 'image/x-icon', 'gif' => 'image/gif',
+		'jpg' => 'image/jpeg', 'webp' => 'image/webp', 'avif' => 'image/avif', 'bmp' => 'image/bmp',
+	];
 	const MISS_TTL = 86400;            // délai avant de retenter un routeur sans favicon
 	const TIME_BUDGET = 40;            // secondes max par routeur
 	const MAX_REQUESTS = 40;           // requêtes HTTP max par routeur
@@ -41,6 +44,8 @@ class FavIcon {
 	const ACCEPT_PAGE = 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8';
 	const ACCEPT_IMAGE = 'image/avif,image/webp,image/svg+xml,image/*,*/*;q=0.8';
 	const ACCEPT_MANIFEST = 'application/manifest+json,application/json;q=0.9,*/*;q=0.8';
+
+	private static string $_cacheDir = self::DEFAULT_CACHE_DIR . '/';
 
 	private string $_routerName;
 	private bool $_debug;
@@ -81,28 +86,46 @@ class FavIcon {
 	/* Cache                                                              */
 	/* ------------------------------------------------------------------ */
 
+	public static function setCacheDir(string $dir): void {
+		self::$_cacheDir = rtrim($dir, '/') . '/';
+	}
+
+	public static function getCacheDir(): string {
+		return self::$_cacheDir;
+	}
+
+	/** Crée le dossier de cache si besoin et vérifie qu'il est accessible en écriture. */
+	public static function isCacheWritable(): bool {
+		$dir = rtrim(self::$_cacheDir, '/');
+		return (is_dir($dir) || @mkdir($dir, 0755, true)) && is_writable($dir);
+	}
+
 	public static function cacheKey(string $routerName): string {
 		return preg_replace('/[^A-Za-z0-9@._-]/', '_', $routerName);
 	}
 
-	/** Chemin web de l'icône en cache (avec ?v= pour invalider le cache navigateur), ou null. */
-	public static function getCached(string $routerName): ?string {
+	/** Fichier en cache d'un routeur : ['file', 'ext', 'type', 'mtime', 'size'], ou null. */
+	public static function findCached(string $routerName): ?array {
 		$key = self::cacheKey($routerName);
 		$best = null;
-		$bestTime = 0;
-		foreach (self::IMAGE_TYPES as $ext) {
-			$file = self::CACHE_DIR . $key . '-favicon.' . $ext;
-			if (is_file($file) && filesize($file) > 0 && ($time = filemtime($file)) >= $bestTime) {
-				$best = $key . '-favicon.' . $ext;
-				$bestTime = $time;
+		foreach (self::IMAGE_TYPES as $ext => $type) {
+			$file = self::$_cacheDir . $key . '-favicon.' . $ext;
+			if (is_file($file) && ($size = filesize($file)) > 0 && ($best === null || filemtime($file) >= $best['mtime'])) {
+				$best = ['file' => $file, 'ext' => $ext, 'type' => $type, 'mtime' => filemtime($file), 'size' => $size];
 			}
 		}
-		return $best === null ? null : self::CACHE_URL . rawurlencode($best) . '?v=' . $bestTime;
+		return $best;
+	}
+
+	/** URL de l'icône en cache (avec ?v= pour invalider le cache navigateur), ou null. */
+	public static function getCached(string $routerName): ?string {
+		$cached = self::findCached($routerName);
+		return $cached === null ? null : 'icon.php?n=' . rawurlencode($routerName) . '&v=' . $cached['mtime'];
 	}
 
 	/** Vrai si une recherche récente n'a rien donné (évite de la relancer à chaque affichage). */
 	public static function hasRecentMiss(string $routerName): bool {
-		$file = self::CACHE_DIR . self::cacheKey($routerName) . '-favicon.miss';
+		$file = self::$_cacheDir . self::cacheKey($routerName) . '-favicon.miss';
 		return is_file($file) && time() - filemtime($file) < self::MISS_TTL;
 	}
 
@@ -128,7 +151,7 @@ class FavIcon {
 		}
 		$this->_log('aucun favicon trouvé');
 		if ($reachable) {
-			@touch(self::CACHE_DIR . self::cacheKey($this->_routerName) . '-favicon.miss');
+			@touch(self::$_cacheDir . self::cacheKey($this->_routerName) . '-favicon.miss');
 		}
 		return null;
 	}
@@ -345,20 +368,20 @@ class FavIcon {
 
 	private function _store(array $icon): ?string {
 		$key = self::cacheKey($this->_routerName);
-		$file = self::CACHE_DIR . $key . '-favicon.' . $icon['ext'];
+		$file = self::$_cacheDir . $key . '-favicon.' . $icon['ext'];
 		$tmp = $file . '.' . getmypid() . '.tmp';
 		if (@file_put_contents($tmp, $icon['data']) === false || !@rename($tmp, $file)) {
 			@unlink($tmp);
-			error_log('[favicon ' . $this->_routerName . '] écriture impossible dans ' . realpath(self::CACHE_DIR));
+			error_log('[favicon ' . $this->_routerName . '] écriture impossible dans ' . self::$_cacheDir);
 			return null;
 		}
 		// une seule icône par routeur : on supprime les anciennes extensions et le marqueur d'échec
-		foreach (self::IMAGE_TYPES as $ext) {
+		foreach (array_keys(self::IMAGE_TYPES) as $ext) {
 			if ($ext !== $icon['ext']) {
-				@unlink(self::CACHE_DIR . $key . '-favicon.' . $ext);
+				@unlink(self::$_cacheDir . $key . '-favicon.' . $ext);
 			}
 		}
-		@unlink(self::CACHE_DIR . $key . '-favicon.miss');
+		@unlink(self::$_cacheDir . $key . '-favicon.miss');
 		clearstatcache();
 		return self::getCached($this->_routerName);
 	}
