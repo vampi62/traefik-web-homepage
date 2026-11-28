@@ -1,6 +1,6 @@
 <?php
 /**
- * Client (lecture seule) de l'API Traefik.
+ * Read-only client for the Traefik API.
  */
 class Traefik {
 
@@ -8,7 +8,7 @@ class Traefik {
 
 	private array $_config;
 	private string $_apiUrl;
-	private array $_services = [];     // services préchargés, par type
+	private array $_services = [];     // preloaded services, by type
 	private string $_lastError = '';
 
 	public function __construct(array $config) {
@@ -16,7 +16,7 @@ class Traefik {
 		$this->_apiUrl = rtrim((string) ($config['apiUrl'] ?? ''), '/') . '/';
 	}
 
-	/** Hôte de Traefik déduit de apiUrl : sert à joindre ses entrypoints depuis ce conteneur. */
+	/** Traefik host derived from apiUrl: used to reach its entrypoints from this container. */
 	public function getHost(): string {
 		return (string) parse_url($this->_apiUrl, PHP_URL_HOST);
 	}
@@ -46,7 +46,7 @@ class Traefik {
 		return array_column($this->_list('entrypoints'), null, 'name');
 	}
 
-	/** Charge tous les services d'un type en une requête (au lieu d'une requête par routeur). */
+	/** Loads all services of a type in one request (instead of one request per router). */
 	public function preloadServices(string $typeRouter): void {
 		$this->_services[$typeRouter] = array_column($this->_list($typeRouter . '/services'), null, 'name');
 	}
@@ -58,7 +58,7 @@ class Traefik {
 		return $this->_get($typeRouter . '/services/' . str_replace('%40', '@', rawurlencode($serviceName)));
 	}
 
-	/** Liste complète en suivant la pagination de l'API (en-tête X-Next-Page). */
+	/** Full list, following the API pagination (X-Next-Page header). */
 	private function _list(string $path): array {
 		$items = [];
 		$page = 1;
@@ -102,7 +102,7 @@ class Traefik {
 			return null;
 		}
 		if ($status !== 200) {
-			return null; // 404 : routeur / service inconnu
+			return null; // 404: unknown router / service
 		}
 		$data = json_decode($body, true);
 		return is_array($data) ? $data : null;

@@ -1,31 +1,31 @@
 <?php
 /**
- * Recherche, téléchargement et mise en cache du favicon d'un routeur Traefik.
+ * Lookup, download and caching of the favicon of a Traefik router.
  *
- * Le lien affiché est construit à partir de la règle Traefik, mais le service
- * peut rediriger (https://wg.example.fr -> /login), être servi sous un préfixe,
- * vérifier l'en-tête Host, ne déclarer son icône que dans un manifest, etc.
- * La recherche procède donc ainsi :
+ * The displayed link is built from the Traefik rule, but the service may
+ * redirect (https://wg.example.fr -> /login), be served under a prefix,
+ * check the Host header, declare its icon only in a manifest, etc.
+ * The lookup therefore proceeds as follows:
  *
- *  1. Points de départ, dans l'ordre :
- *       a. le serveur backend (URL fournie par l'API Traefik), en envoyant les
- *          mêmes en-têtes que Traefik (Host public, X-Forwarded-*) : on évite
- *          ainsi les middlewares d'authentification et les restrictions d'IP ;
- *       b. l'URL publique (le lien de la page), jointe en passant par Traefik
- *          lui-même (CURLOPT_CONNECT_TO), exactement comme le navigateur.
- *  2. Les redirections sont suivies manuellement : HTTP 3xx, <meta refresh> et
- *     redirections JavaScript simples. Une redirection vers l'hôte public est
- *     ramenée sur le backend ; une redirection vers un autre domaine (portail
- *     SSO...) n'est pas suivie, pour ne pas récupérer l'icône du portail.
- *  3. Sur la page obtenue, les candidats sont essayés par ordre de préférence :
- *     <link rel="icon"> (SVG puis taille la plus adaptée), apple-touch-icon,
- *     icônes du manifest web, puis favicon.ico / .svg / .png. Une réponse n'est
- *     retenue que si son contenu est réellement une image (détection par
- *     signature : les SPA renvoient souvent leur index.html en 200).
- *  4. L'icône est enregistrée dans le dossier de cache (config "cacheDir", hors de
- *     la racine web) avec sa vraie extension, puis servie par icon.php. Si rien
- *     n'est trouvé, un marqueur évite de relancer la recherche à chaque affichage
- *     pendant MISS_TTL secondes (le bouton de rafraîchissement force la recherche).
+ *  1. Starting points, in order:
+ *       a. the backend server (URL provided by the Traefik API), sending the
+ *          same headers as Traefik (public Host, X-Forwarded-*): this avoids
+ *          authentication middlewares and IP restrictions;
+ *       b. the public URL (the page link), reached through Traefik itself
+ *          (CURLOPT_CONNECT_TO), exactly like the browser.
+ *  2. Redirects are followed manually: HTTP 3xx, <meta refresh> and simple
+ *     JavaScript redirects. A redirect to the public host is brought back to
+ *     the backend; a redirect to another domain (SSO portal...) is not
+ *     followed, so as not to pick up the portal's icon.
+ *  3. On the resulting page, candidates are tried in order of preference:
+ *     <link rel="icon"> (SVG first, then the most suitable size), apple-touch-icon,
+ *     web manifest icons, then favicon.ico / .svg / .png. A response is only
+ *     accepted if its content is really an image (signature detection:
+ *     SPAs often return their index.html with a 200).
+ *  4. The icon is saved in the cache folder (config "cacheDir", outside the
+ *     web root) with its real extension, then served by icon.php. If nothing
+ *     is found, a marker prevents restarting the lookup on every display
+ *     for MISS_TTL seconds (the refresh button forces the lookup).
  */
 class FavIcon {
 
@@ -34,12 +34,12 @@ class FavIcon {
 		'svg' => 'image/svg+xml', 'png' => 'image/png', 'ico' => 'image/x-icon', 'gif' => 'image/gif',
 		'jpg' => 'image/jpeg', 'webp' => 'image/webp', 'avif' => 'image/avif', 'bmp' => 'image/bmp',
 	];
-	const MISS_TTL = 86400;            // délai avant de retenter un routeur sans favicon
-	const TIME_BUDGET = 40;            // secondes max par routeur
-	const MAX_REQUESTS = 40;           // requêtes HTTP max par routeur
+	const MISS_TTL = 86400;            // delay before retrying a router without a favicon
+	const TIME_BUDGET = 40;            // max seconds per router
+	const MAX_REQUESTS = 40;           // max HTTP requests per router
 	const MAX_REDIRECTS = 8;
-	const MAX_PAGE_SIZE = 3145728;     // 3 Mo
-	const MAX_ICON_SIZE = 2097152;     // 2 Mo
+	const MAX_PAGE_SIZE = 3145728;     // 3 MB
+	const MAX_ICON_SIZE = 2097152;     // 2 MB
 	const USER_AGENT = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36';
 	const ACCEPT_PAGE = 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8';
 	const ACCEPT_IMAGE = 'image/avif,image/webp,image/svg+xml,image/*,*/*;q=0.8';
@@ -50,20 +50,20 @@ class FavIcon {
 	private string $_routerName;
 	private bool $_debug;
 	private string $_publicUrl;
-	private ?array $_public;           // URL publique (lien affiché) décomposée
-	private ?array $_backend;          // URL du serveur backend décomposée
+	private ?array $_public;           // public URL (displayed link), parsed
+	private ?array $_backend;          // backend server URL, parsed
 	private string $_pathPrefix;
-	private ?bool $_stripPrefix;       // true : le préfixe est retiré avant le backend, null : inconnu
+	private ?bool $_stripPrefix;       // true: the prefix is stripped before the backend, null: unknown
 	private bool $_passHostHeader;
-	private array $_connectTo = [];    // "hôte:port:traefik:port" pour joindre l'URL publique via Traefik
+	private array $_connectTo = [];    // "host:port:traefik:port" to reach the public URL through Traefik
 	private array $_tried = [];
 	private int $_requests = 0;
 	private float $_deadline;
 
 	/**
-	 * @param array  $target      voir Route::getFaviconTarget()
-	 * @param string $routerName  nom complet du routeur (ex. "jeedom@docker"), sert de clé de cache
-	 * @param string $traefikHost hôte de Traefik joignable depuis ce conteneur (déduit de apiUrl)
+	 * @param array  $target      see Route::getFaviconTarget()
+	 * @param string $routerName  full router name (e.g. "jeedom@docker"), used as the cache key
+	 * @param string $traefikHost Traefik host reachable from this container (derived from apiUrl)
 	 */
 	public function __construct(array $target, string $routerName, string $traefikHost = '', bool $debug = false) {
 		$this->_routerName = $routerName;
@@ -94,7 +94,7 @@ class FavIcon {
 		return self::$_cacheDir;
 	}
 
-	/** Crée le dossier de cache si besoin et vérifie qu'il est accessible en écriture. */
+	/** Creates the cache folder if needed and checks that it is writable. */
 	public static function isCacheWritable(): bool {
 		$dir = rtrim(self::$_cacheDir, '/');
 		return (is_dir($dir) || @mkdir($dir, 0755, true)) && is_writable($dir);
@@ -104,7 +104,7 @@ class FavIcon {
 		return preg_replace('/[^A-Za-z0-9@._-]/', '_', $routerName);
 	}
 
-	/** Fichier en cache d'un routeur : ['file', 'ext', 'type', 'mtime', 'size'], ou null. */
+	/** Cached file of a router: ['file', 'ext', 'type', 'mtime', 'size'], or null. */
 	public static function findCached(string $routerName): ?array {
 		$key = self::cacheKey($routerName);
 		$best = null;
@@ -117,23 +117,23 @@ class FavIcon {
 		return $best;
 	}
 
-	/** URL de l'icône en cache (avec ?v= pour invalider le cache navigateur), ou null. */
+	/** URL of the cached icon (with ?v= to invalidate the browser cache), or null. */
 	public static function getCached(string $routerName): ?string {
 		$cached = self::findCached($routerName);
 		return $cached === null ? null : 'icon.php?n=' . rawurlencode($routerName) . '&v=' . $cached['mtime'];
 	}
 
-	/** Vrai si une recherche récente n'a rien donné (évite de la relancer à chaque affichage). */
+	/** True if a recent lookup found nothing (avoids restarting it on every display). */
 	public static function hasRecentMiss(string $routerName): bool {
 		$file = self::$_cacheDir . self::cacheKey($routerName) . '-favicon.miss';
 		return is_file($file) && time() - filemtime($file) < self::MISS_TTL;
 	}
 
 	/* ------------------------------------------------------------------ */
-	/* Recherche                                                          */
+	/* Lookup                                                             */
 	/* ------------------------------------------------------------------ */
 
-	/** Recherche l'icône, la met en cache et renvoie son chemin web (null si introuvable). */
+	/** Looks up the icon, caches it and returns its web path (null if not found). */
 	public function updateFavicon(): ?string {
 		$reachable = false;
 		foreach ($this->_startPoints() as [$startUrl, $viaBackend]) {
@@ -156,12 +156,12 @@ class FavIcon {
 		return null;
 	}
 
-	/** Liste ordonnée des URL de départ : [url, viaBackend]. */
+	/** Ordered list of starting URLs: [url, viaBackend]. */
 	private function _startPoints(): array {
 		$points = [];
 		if ($this->_backend !== null) {
 			$origin = self::_origin($this->_backend);
-			// le backend reçoit le préfixe sauf si un middleware stripPrefix le retire
+			// the backend receives the prefix unless a stripPrefix middleware removes it
 			if ($this->_pathPrefix !== '' && $this->_stripPrefix !== true) {
 				$points[] = [$origin . '/' . ltrim($this->_pathPrefix, '/'), true];
 			}
@@ -174,8 +174,8 @@ class FavIcon {
 	}
 
 	/**
-	 * Charge la page HTML finale à partir d'une URL en suivant les redirections.
-	 * Renvoie null si le point de départ est injoignable.
+	 * Loads the final HTML page from a URL, following redirects.
+	 * Returns null if the starting point is unreachable.
 	 */
 	private function _loadPage(string $url, bool $viaBackend): ?array {
 		$visited = [];
@@ -185,7 +185,7 @@ class FavIcon {
 			$visited[$url] = true;
 			$response = $this->_request($url, self::ACCEPT_PAGE, self::MAX_PAGE_SIZE);
 			if ($response['status'] === 0) {
-				// injoignable : abandon au départ, sinon on garde l'origine de la dernière réponse
+				// unreachable: give up at the start, otherwise keep the origin of the last response
 				return $previous === null ? null : self::_emptyPage($previous, $lastStatus);
 			}
 			$previous = $url;
@@ -193,7 +193,7 @@ class FavIcon {
 			if ($response['status'] >= 300 && $response['status'] < 400) {
 				$next = $response['location'] !== null ? $this->_followTarget($response['location'], $viaBackend) : null;
 				if ($next === null) {
-					// redirection vers un autre domaine (SSO...) : on reste sur l'origine du service
+					// redirect to another domain (SSO...): stay on the service's origin
 					$this->_log('redirection non suivie : ' . ($response['location'] ?? '(vide)'));
 					return self::_emptyPage($url, $response['status']);
 				}
@@ -202,7 +202,7 @@ class FavIcon {
 			}
 			$page = $this->_parseHtml(self::_isHtml($response) ? $response['body'] : '', $url);
 			$page['status'] = $response['status'];
-			// redirection côté client, uniquement si la page ne déclare aucune icône
+			// client-side redirect, only if the page declares no icon
 			if (!$page['icons'] && $page['manifest'] === null && $page['redirect'] !== null) {
 				$next = $this->_followTarget($page['redirect'], $viaBackend);
 				if ($next !== null) {
@@ -216,7 +216,7 @@ class FavIcon {
 		return self::_emptyPage($url, $lastStatus);
 	}
 
-	/** Essaie les candidats de la page par ordre de préférence. */
+	/** Tries the page's candidates in order of preference. */
 	private function _findIcon(array $page, string $startUrl, bool $viaBackend): ?array {
 		$groups = [
 			fn () => $page['icons'],
@@ -237,7 +237,7 @@ class FavIcon {
 		return null;
 	}
 
-	/** Extrait icônes, manifest et redirection éventuelle d'une page HTML. */
+	/** Extracts icons, manifest and any redirect from an HTML page. */
 	private function _parseHtml(string $html, string $pageUrl): array {
 		$page = ['url' => $pageUrl, 'status' => 0, 'icons' => [], 'manifest' => null, 'redirect' => null];
 		if (trim($html) === '') {
@@ -266,7 +266,7 @@ class FavIcon {
 				} elseif (array_intersect(['apple-touch-icon', 'apple-touch-icon-precomposed'], $rels)) {
 					$page['icons'][] = ['url' => $url, 'score' => 70];
 				}
-				// "mask-icon" volontairement ignoré : SVG monochrome, souvent invisible
+				// "mask-icon" deliberately ignored: monochrome SVG, often invisible
 			}
 			foreach ($doc->getElementsByTagName('meta') as $node) {
 				if (strtolower(self::_attr($node, 'http-equiv')) === 'refresh'
@@ -285,7 +285,7 @@ class FavIcon {
 		return $page;
 	}
 
-	/** Icônes déclarées dans le manifest web (PWA). */
+	/** Icons declared in the web manifest (PWA). */
 	private function _manifestIcons(string $manifestUrl, bool $viaBackend): array {
 		$response = $this->_request($this->_iconTarget($manifestUrl, $viaBackend), self::ACCEPT_MANIFEST, self::MAX_PAGE_SIZE);
 		if ($response['status'] !== 200) {
@@ -304,7 +304,7 @@ class FavIcon {
 			if (in_array('any', $purposes, true)) {
 				$score = self::_score((string) ($icon['sizes'] ?? ''), (string) ($icon['type'] ?? ''), $url) - 15;
 			} elseif (in_array('maskable', $purposes, true)) {
-				$score = 45; // marges importantes, mais mieux que rien
+				$score = 45; // large margins, but better than nothing
 			} else {
 				continue;   // monochrome
 			}
@@ -313,7 +313,7 @@ class FavIcon {
 		return self::_sortCandidates($icons);
 	}
 
-	/** Emplacements conventionnels : dossier de la page, préfixe de départ, racine. */
+	/** Conventional locations: page folder, starting prefix, root. */
 	private function _fallbacks(string $pageUrl, string $startUrl): array {
 		$dirs = [];
 		$origins = [];
@@ -341,7 +341,7 @@ class FavIcon {
 		return $candidates;
 	}
 
-	/** Télécharge un candidat et vérifie qu'il s'agit bien d'une image. */
+	/** Downloads a candidate and checks that it really is an image. */
 	private function _fetchIcon(string $url, bool $viaBackend): ?array {
 		if (str_starts_with(strtolower($url), 'data:')) {
 			return self::_decodeDataUri($url);
@@ -375,7 +375,7 @@ class FavIcon {
 			error_log('[favicon ' . $this->_routerName . '] écriture impossible dans ' . self::$_cacheDir);
 			return null;
 		}
-		// une seule icône par routeur : on supprime les anciennes extensions et le marqueur d'échec
+		// a single icon per router: remove the old extensions and the failure marker
 		foreach (array_keys(self::IMAGE_TYPES) as $ext) {
 			if ($ext !== $icon['ext']) {
 				@unlink(self::$_cacheDir . $key . '-favicon.' . $ext);
@@ -401,7 +401,7 @@ class FavIcon {
 		$headers = ['Accept: ' . $accept, 'Accept-Language: fr-FR,fr;q=0.9,en;q=0.8'];
 		$connectTo = [];
 		if ($this->_backend !== null && $p['host'] === $this->_backend['host']) {
-			// requête directe au backend : on envoie ce que Traefik enverrait
+			// direct request to the backend: send what Traefik would send
 			if ($this->_public !== null && $this->_passHostHeader) {
 				$host = self::_hostHeader($this->_public);
 				$headers[] = 'Host: ' . $host;
@@ -417,7 +417,7 @@ class FavIcon {
 		}
 		[$response, $errno, $error] = $this->_exec($url, $headers, $connectTo, $maxSize);
 		if ($connectTo && in_array($errno, [CURLE_COULDNT_RESOLVE_HOST, CURLE_COULDNT_CONNECT], true)) {
-			// Traefik injoignable sous ce nom : on retente avec la résolution DNS normale
+			// Traefik unreachable under this name: retry with normal DNS resolution
 			[$response, $errno, $error] = $this->_exec($url, $headers, [], $maxSize);
 		}
 		$this->_log(sprintf('%s -> %d %s%s%s', $url, $response['status'], $response['type'],
@@ -428,7 +428,7 @@ class FavIcon {
 	private function _exec(string $url, array $headers, array $connectTo, int $maxSize): array {
 		$body = '';
 		$options = [
-			CURLOPT_FOLLOWLOCATION => false, // redirections gérées à la main (voir _followTarget)
+			CURLOPT_FOLLOWLOCATION => false, // redirects handled manually (see _followTarget)
 			CURLOPT_SSL_VERIFYPEER => false,
 			CURLOPT_SSL_VERIFYHOST => 0,
 			CURLOPT_CONNECTTIMEOUT => 4,
@@ -438,7 +438,7 @@ class FavIcon {
 			CURLOPT_HTTPHEADER => $headers,
 			CURLOPT_WRITEFUNCTION => static function ($handle, string $chunk) use (&$body, $maxSize): int {
 				$body .= $chunk;
-				return strlen($body) > $maxSize ? 0 : strlen($chunk); // 0 = interrompt le transfert
+				return strlen($body) > $maxSize ? 0 : strlen($chunk); // 0 = abort the transfer
 			},
 		];
 		if (defined('CURLOPT_PROTOCOLS_STR')) {
@@ -469,7 +469,7 @@ class FavIcon {
 	/* URL                                                                */
 	/* ------------------------------------------------------------------ */
 
-	/** Prochaine URL à charger pour une redirection de page, ou null si elle sort du service. */
+	/** Next URL to load for a page redirect, or null if it leaves the service. */
 	private function _followTarget(string $url, bool $viaBackend): ?string {
 		$p = self::_parse($url);
 		if ($p === null || !in_array($p['scheme'], ['http', 'https'], true)) {
@@ -481,14 +481,14 @@ class FavIcon {
 		return $this->_public !== null && $p['host'] === $this->_public['host'] ? $url : null;
 	}
 
-	/** URL à télécharger pour une icône (une icône sur un CDN externe reste autorisée). */
+	/** URL to download for an icon (an icon on an external CDN is still allowed). */
 	private function _iconTarget(string $url, bool $viaBackend): string {
 		return $viaBackend ? ($this->_toBackend($url) ?? $url) : $url;
 	}
 
 	/**
-	 * Ramène une URL sur le backend : une URL de l'hôte public est réécrite vers le
-	 * backend (en retirant le préfixe si Traefik le retire). Null pour un autre hôte.
+	 * Brings a URL back to the backend: a public-host URL is rewritten to the
+	 * backend (removing the prefix if Traefik strips it). Null for any other host.
 	 */
 	private function _toBackend(string $url): ?string {
 		$p = self::_parse($url);
@@ -529,7 +529,7 @@ class FavIcon {
 		return $p['scheme'] . '://' . self::_hostHeader($p);
 	}
 
-	/** Résolution d'une référence relative (RFC 3986), limitée à http(s) et data:. */
+	/** Resolution of a relative reference (RFC 3986), limited to http(s) and data:. */
 	private static function _resolve(string $base, string $ref): ?string {
 		$ref = trim($ref);
 		if ($ref === '' || str_starts_with($ref, '#')) {
@@ -577,10 +577,10 @@ class FavIcon {
 	}
 
 	/* ------------------------------------------------------------------ */
-	/* Contenu                                                            */
+	/* Content                                                            */
 	/* ------------------------------------------------------------------ */
 
-	/** Score d'un candidat : SVG > PNG 48-256 px > icône sans taille > petites icônes. */
+	/** Candidate score: SVG > PNG 48-256 px > icon without size > small icons. */
 	private static function _score(string $sizes, string $type, string $url): int {
 		$sizes = strtolower(trim($sizes));
 		$path = strtolower((string) parse_url($url, PHP_URL_PATH));
@@ -599,11 +599,11 @@ class FavIcon {
 	}
 
 	private static function _sortCandidates(array $candidates): array {
-		usort($candidates, fn ($a, $b) => $b['score'] <=> $a['score']); // tri stable : l'ordre du document départage
+		usort($candidates, fn ($a, $b) => $b['score'] <=> $a['score']); // stable sort: document order breaks ties
 		return $candidates;
 	}
 
-	/** Type d'image d'après la signature du contenu (indépendant du Content-Type annoncé). */
+	/** Image type from the content signature (independent of the announced Content-Type). */
 	private static function _sniff(string $data): ?string {
 		if (strlen($data) < 4) {
 			return null;
@@ -650,7 +650,7 @@ class FavIcon {
 		return ['url' => $url, 'status' => $status, 'icons' => [], 'manifest' => null, 'redirect' => null];
 	}
 
-	/** Parseur HTML5 natif (PHP >= 8.4) si disponible, sinon DOMDocument. */
+	/** Native HTML5 parser (PHP >= 8.4) if available, otherwise DOMDocument. */
 	private static function _dom(string $html): ?object {
 		if (class_exists('Dom\HTMLDocument')) {
 			try {

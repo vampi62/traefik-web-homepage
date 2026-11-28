@@ -1,5 +1,5 @@
 <?php
-// Chargement commun à index.php, favicon.php et icon.php
+// Shared loading for index.php, favicon.php and icon.php
 
 require_once __DIR__ . '/network.class.php';
 require_once __DIR__ . '/rule.class.php';
@@ -13,16 +13,16 @@ function loadConfig(): array {
 		http_response_code(500);
 		exit('config.json introuvable ou invalide');
 	}
-	// cache des icônes hors de la racine web ; un chemin relatif part du dossier du site
+	// icon cache outside the web root; a relative path starts from the site folder
 	$cacheDir = (string) ($config['cacheDir'] ?? FavIcon::DEFAULT_CACHE_DIR);
 	FavIcon::setCacheDir(str_starts_with($cacheDir, '/') ? $cacheDir : dirname(__DIR__) . '/' . $cacheDir);
 	return $config;
 }
 
 /**
- * Routes visibles par le client courant, indexées par "type-nom" (ex. "http-jeedom@docker").
+ * Routes visible to the current client, indexed by "type-name" (e.g. "http-jeedom@docker").
  *
- * @param string|null $onlyId ne construire qu'une seule route (utilisé par favicon.php)
+ * @param string|null $onlyId build a single route only (used by favicon.php)
  * @return Route[]
  */
 function collectRoutes(array $config, Traefik $traefik, ?string $onlyId = null): array {

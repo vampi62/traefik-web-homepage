@@ -1,0 +1,45 @@
+# Example deployment: the repository's html/ folder is copied to /opt/webmenu/site
+# and this docker/ folder to /opt/webmenu/docker.
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  webmenu:
+    image: php:8.5-apache
+    container_name: webmenu
+    user: "33:33"
+    networks: [default, proxy]
+    read_only: true
+    security_opt: [no-new-privileges]
+    cap_drop: [ALL]
+    tmpfs: [/var/run/apache2]
+    volumes:
+      - /opt/webmenu/site:/var/www/html:ro
+      - /opt/webmenu/docker/remoteip.conf:/etc/apache2/conf-enabled/remoteip.conf:ro
+      - webmenu_cache:/var/cache/webmenu
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.webmenu.rule=Host(`example.com`)"
+      - "traefik.http.routers.webmenu.entrypoints=websecure"
+      - "traefik.http.routers.webmenu.tls.certresolver=myresolver"
+      - "traefik.http.routers.webmenu.service=webmenu@docker"
+      - "traefik.http.services.webmenu.loadbalancer.server.port=80"
+    mem_limit: 128m
+    memswap_limit: 192m
+    logging: *logging
+    restart: unless-stopped
+
+networks:
+  default:
+    name: webmenu
+  proxy:
+    name: proxy
+    external: true
+
+volumes:
+  webmenu_cache:
+    name: webmenu_cache

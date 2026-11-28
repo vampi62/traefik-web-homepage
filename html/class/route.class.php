@@ -8,11 +8,11 @@ class Route {
 	private string $_routerUrl = "";
 	private bool $_debugModule = false;
 	private bool $_serviceIsUp = false; // validate with function checkIfServiceIsUp, return if the service is up in traefik
-	private string $_backendUrl = ""; // url du premier serveur UP du service
+	private string $_backendUrl = ""; // URL of the service's first UP server
 	private bool $_passHostHeader = true;
 	private bool $_middlewareAccessValid = false; // validate with function checkIfUserIsPermit, return if user can view the router
 	private string $_internalUrlPath = "";
-	private array $_entryPointPorts = array(); // port public => port d'écoute de Traefik
+	private array $_entryPointPorts = array(); // public port => Traefik listening port
 	private string $_clientIp;
 	private array $_logMessage = ["middleware" => array()];
 
@@ -41,7 +41,7 @@ class Route {
 		return $this->_debugModule;
 	}
 
-	// un nom sans "@provider" désigne un objet du même provider que son parent
+	// a name without "@provider" refers to an object of the same provider as its parent
 	private static function _qualifyName(string $name, string $provider): string {
 		return ($name === '' || str_contains($name, '@') || $provider === '') ? $name : $name . '@' . $provider;
 	}
@@ -102,7 +102,7 @@ class Route {
 		return $this->_middlewareAccessValid;
 	}
 
-	// recherche le premier serveur UP du service (en suivant les services weighted / mirroring / failover)
+	// finds the service's first UP server (following weighted / mirroring / failover services)
 	public function checkIfServiceIsUp(Traefik $traefik): bool {
 		$serviceName = self::_qualifyName((string) ($this->_route['service'] ?? ''), $this->_route['provider'] ?? '');
 		$this->_backendUrl = $this->_resolveBackend($traefik, $serviceName);
@@ -139,7 +139,7 @@ class Route {
 		return '';
 	}
 
-	// les serveurs TCP sont donnés sous forme "ip:port" : on ajoute le schéma
+	// TCP servers are given as "ip:port": add the scheme
 	private function _normalizeBackend(string $server): string {
 		if ($server === '' || str_contains($server, '://')) {
 			return $server;
@@ -151,23 +151,23 @@ class Route {
 		return preg_match('/:(\d+)(?:\/\w+)?$/', $address, $m) ? (int) $m[1] : null;
 	}
 
-	// construit le lien à partir de la règle ; false si le client ne peut pas atteindre ce routeur
+	// builds the link from the rule; false if the client cannot reach this router
 	public function buildLinkURL(array $entrypointsList, array $entrypointName): bool {
 		$parts = TraefikRule::evaluate((string) ($this->_route['rule'] ?? ''), $this->_clientIp);
 		if ($parts === null) {
 			return false;
 		}
 		$url = (isset($this->_route['tls']) ? 'https://' : 'http://');
-		// si pas de host, on prend le nom de domaine de la session
+		// if there is no host, use the session's domain name
 		$url .= $parts['host'] ?? ($_SERVER['HTTP_HOST'] ?? 'localhost');
-		// ports d'écoute de Traefik pour les ports publics standards (utilisés pour joindre le service via Traefik)
+		// Traefik listening ports for the standard public ports (used to reach the service through Traefik)
 		foreach (['http' => 80, 'https' => 443] as $scheme => $publicPort) {
 			$port = self::_addressPort($entrypointsList[$entrypointName[$scheme] ?? '']['address'] ?? '');
 			if ($port !== null) {
 				$this->_entryPointPorts[$publicPort] = $port;
 			}
 		}
-		// si l'entrypoint n'est pas l'entrypoint http ou https, on ajoute son port
+		// if the entrypoint is neither the http nor the https entrypoint, add its port
 		$routeEntryPoints = $this->_route['entryPoints'] ?? [];
 		if (!in_array($entrypointName['https'], $routeEntryPoints) && !in_array($entrypointName['http'], $routeEntryPoints)) {
 			foreach ($routeEntryPoints as $entryPoint) {
@@ -190,7 +190,7 @@ class Route {
 		return true;
 	}
 
-	// middlewares appliqués par le routeur, chaînes dépliées
+	// middlewares applied by the router, chains expanded
 	private function _effectiveMiddlewares(array $names, string $provider, int $depth = 0): array {
 		$list = [];
 		foreach ($names as $name) {
@@ -207,7 +207,7 @@ class Route {
 		return $list;
 	}
 
-	// true : Traefik retire le préfixe avant le backend ; null : réécriture non modélisée
+	// true: Traefik strips the prefix before the backend; null: rewrite not modelled
 	private function _stripsPrefix(): ?bool {
 		if ($this->_internalUrlPath === '') {
 			return false;
@@ -227,7 +227,7 @@ class Route {
 		return false;
 	}
 
-	// informations nécessaires à la recherche du favicon (voir FavIcon)
+	// information needed for the favicon lookup (see FavIcon)
 	public function getFaviconTarget(): array {
 		return array(
 			'publicUrl' => $this->_routerUrl,

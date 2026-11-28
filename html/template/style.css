@@ -10,12 +10,12 @@
 	--muted: #6b7385;
 	--down: #cf3f3f;
 	--down-bg: #fdeeee;
-	--accent: #5b6cff;     /* surchargé par la couleur de chaque catégorie */
+	--accent: #5b6cff;     /* overridden by each category's color */
 	--on-accent: #ffffff;
 	--shadow: 0 1px 2px rgb(16 24 40 / 6%), 0 4px 14px rgb(16 24 40 / 6%);
 	--radius: 14px;
-	--card-w: 132px;       /* largeur mini d'une carte */
-	--card-max: 210px;     /* largeur maxi d'une carte */
+	--card-w: 132px;       /* minimum card width */
+	--card-max: 210px;     /* maximum card width */
 	--gap: 12px;
 	--pad: 16px;
 	font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
@@ -28,7 +28,7 @@
 		--surface: #1f2228;
 		--card: #282c34;
 		--card-hover: #323743;
-		--icon-bg: #e9ebf0;  /* pastille claire : les favicons sombres restent visibles */
+		--icon-bg: #e9ebf0;  /* light badge: dark favicons stay visible */
 		--border: #2f343d;
 		--text: #e7e9ee;
 		--muted: #9aa2b1;
@@ -44,7 +44,7 @@
 	box-sizing: border-box;
 }
 
-/* les règles "display" des composants ne doivent pas annuler l'attribut hidden (filtre de recherche) */
+/* components' "display" rules must not override the hidden attribute (search filter) */
 [hidden] {
 	display: none !important;
 }
@@ -56,7 +56,7 @@ body {
 	color: var(--text);
 }
 
-/* ---------- barre du haut ---------- */
+/* ---------- top bar ---------- */
 
 .topbar {
 	position: sticky;
@@ -78,7 +78,7 @@ body {
 	white-space: nowrap;
 }
 
-/* ---------- recherche ---------- */
+/* ---------- search ---------- */
 
 .search {
 	position: relative;
@@ -192,7 +192,7 @@ body {
 	animation: spin 1s linear infinite;
 }
 
-/* ---------- contenu ---------- */
+/* ---------- content ---------- */
 
 .main {
 	max-width: 1680px;
@@ -216,7 +216,7 @@ body {
 	color: var(--muted);
 }
 
-/* ---------- catégories : panneaux qui contiennent leurs cartes ---------- */
+/* ---------- categories: panels that contain their cards ---------- */
 
 .categories {
 	display: flex;
@@ -227,9 +227,9 @@ body {
 }
 
 /*
- * --count (nombre de cartes, fixé en JS) dimensionne le panneau : largeur de base
- * = count cartes sur une ligne, croissance proportionnelle au nombre de cartes
- * pour que toutes les cartes d'une ligne gardent une largeur proche.
+ * --count (number of cards, set in JS) sizes the panel: base width
+ * = count cards on one row, growing proportionally to the number of cards
+ * so that all cards on a row keep a similar width.
  */
 .category {
 	--count: 1;
@@ -305,7 +305,7 @@ body {
 	font-size: .85rem;
 }
 
-/* ---------- cartes (liens) ---------- */
+/* ---------- cards (links) ---------- */
 
 .cards {
 	display: grid;
@@ -317,7 +317,7 @@ body {
 	grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
 }
 
-/* sans catégories, les cartes sont posées sur le fond de page : on les détache */
+/* without categories, cards sit on the page background: make them stand out */
 .cards--flat .card:not(.card--down) {
 	border-color: var(--border);
 	background: var(--surface);
@@ -390,7 +390,7 @@ a.card:focus-visible {
 	display: none;
 }
 
-/* icône de repli : initiale sur une couleur dérivée du nom */
+/* fallback icon: initial on a color derived from the name */
 .card__monogram {
 	display: grid;
 	place-items: center;

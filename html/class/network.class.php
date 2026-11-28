@@ -1,18 +1,18 @@
 <?php
 /**
- * Adresses IP : appartenance à une plage CIDR (IPv4 / IPv6) et IP réelle du client
- * derrière un ou plusieurs reverse proxies.
+ * IP addresses: membership of a CIDR range (IPv4 / IPv6) and real client IP
+ * behind one or more reverse proxies.
  */
 class Network {
 
-	// proxies de confiance par défaut : réseaux privés (Traefik, réseau Docker) et boucle locale
+	// default trusted proxies: private networks (Traefik, Docker network) and loopback
 	const DEFAULT_TRUSTED_PROXIES = ['127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '::1/128', 'fc00::/7'];
 
 	/**
-	 * IP du client. X-Forwarded-For n'est lu que si la connexion vient d'un proxy de
-	 * confiance, et il est parcouru de droite à gauche : la première adresse qui n'est
-	 * pas un proxy de confiance est le client (une valeur forgée par le client, à
-	 * gauche de la chaîne, est donc ignorée). Fonctionne aussi derrière mod_remoteip.
+	 * Client IP. X-Forwarded-For is only read if the connection comes from a trusted
+	 * proxy, and it is walked from right to left: the first address that is not a
+	 * trusted proxy is the client (a value forged by the client, on the left of the
+	 * chain, is therefore ignored). Also works behind mod_remoteip.
 	 */
 	public static function clientIp(array $trustedProxies): string {
 		$ip = (string) ($_SERVER['REMOTE_ADDR'] ?? '');
@@ -22,7 +22,7 @@ class Network {
 		$chain = array_map('trim', explode(',', (string) $_SERVER['HTTP_X_FORWARDED_FOR']));
 		for ($i = count($chain) - 1; $i >= 0; $i--) {
 			if (@inet_pton($chain[$i]) === false) {
-				break; // valeur invalide : on s'arrête au dernier maillon fiable
+				break; // invalid value: stop at the last trusted link
 			}
 			$ip = $chain[$i];
 			if (!self::inList($ip, $trustedProxies)) {
@@ -41,14 +41,14 @@ class Network {
 		return false;
 	}
 
-	// IPv4 et IPv6, avec ou sans masque CIDR
+	// IPv4 and IPv6, with or without a CIDR mask
 	public static function inRange(string $ip, string $range): bool {
 		[$subnet, $bits] = array_pad(explode('/', trim($range), 2), 2, null);
 		$ipBin = @inet_pton(trim($ip));
 		$subnetBin = @inet_pton($subnet);
 		if ($ipBin !== false && $subnetBin !== false && strlen($ipBin) === 16 && strlen($subnetBin) === 4
 			&& str_starts_with($ipBin, str_repeat("\0", 10) . "\xff\xff")) {
-			$ipBin = substr($ipBin, 12); // IPv4 mappée en IPv6 (::ffff:a.b.c.d)
+			$ipBin = substr($ipBin, 12); // IPv4 mapped into IPv6 (::ffff:a.b.c.d)
 		}
 		if ($ipBin === false || $subnetBin === false || strlen($ipBin) !== strlen($subnetBin)) {
 			return false;

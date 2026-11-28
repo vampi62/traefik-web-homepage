@@ -10,7 +10,7 @@ $routersList = array();
 foreach (collectRoutes($config, $traefik) as $id => $route) {
 	$info = $route->getLinkInfo();
 	$info["favicon"] = FavIcon::getCached($route->getName());
-	// recherche à lancer par le navigateur : service UP, pas d'icône en cache, pas d'échec récent
+	// lookup to be started by the browser: service UP, no cached icon, no recent failure
 	$info["faviconPending"] = $cacheWritable && $info["up"] && $info["favicon"] === null && !FavIcon::hasRecentMiss($route->getName());
 	$routersList[$id] = $info;
 }
@@ -23,7 +23,7 @@ if (!$cacheWritable) {
 	$errors[] = "Le cache des icônes (" . FavIcon::getCacheDir() . ") n'est pas accessible en écriture : les icônes ne peuvent pas être enregistrées.";
 }
 
-# données transmises au client
+# data passed to the client
 $appData = array(
 	"routers" => $routersList,
 	"config" => array(
@@ -35,7 +35,7 @@ $appData = array(
 );
 $json = json_encode($appData, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
 
-# injection des données dans la page (avant le script, après le doctype)
+# inject the data into the page (before the script, after the doctype)
 header("Content-Type: text/html; charset=utf-8");
 echo str_replace(
 	"<!-- APP_DATA -->",

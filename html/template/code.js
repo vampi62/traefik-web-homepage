@@ -5,17 +5,17 @@
 	const routers = DATA.routers || {};
 	const config = DATA.config || {};
 	const DEBUG = Boolean(config.debug);
-	const CONCURRENCY = 6; // recherches de favicon simultanées
+	const CONCURRENCY = 6; // simultaneous favicon lookups
 
 	const main = document.getElementById('main');
 	const refreshButton = document.getElementById('refresh');
 	const progress = document.getElementById('progress');
 	const search = document.getElementById('search');
 	const noResults = document.createElement('p');
-	const cardsById = new Map(); // un routeur peut apparaître dans plusieurs catégories
+	const cardsById = new Map(); // a router can appear in several categories
 	let busy = false;
 
-	/* ---------- utilitaires ---------- */
+	/* ---------- utilities ---------- */
 
 	function el(tag, className, text) {
 		const node = document.createElement(tag);
@@ -30,7 +30,7 @@
 		return hash % 360;
 	}
 
-	// couleur de texte lisible (noir ou blanc) sur un fond #rgb / #rrggbb
+	// readable text color (black or white) on a #rgb / #rrggbb background
 	function readableOn(color) {
 		const match = /^#?([\da-f]{3}|[\da-f]{6})$/i.exec(color || '');
 		if (!match) return '#ffffff';
@@ -41,7 +41,7 @@
 		return 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.179 ? '#111111' : '#ffffff';
 	}
 
-	// texte comparable : minuscules, sans accents
+	// comparable text: lowercase, without accents
 	function normalize(text) {
 		return String(text || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
 	}
@@ -55,14 +55,14 @@
 		}
 	}
 
-	/* ---------- cartes ---------- */
+	/* ---------- cards ---------- */
 
 	function setIcon(card, src) {
 		const holder = card.querySelector('.card__icon');
 		const img = el('img');
 		img.alt = '';
 		img.decoding = 'async';
-		// on ne remplace l'initiale qu'une fois l'image chargée (pas d'icône cassée)
+		// only replace the initial once the image has loaded (no broken icon)
 		img.addEventListener('load', () => {
 			holder.querySelectorAll('img').forEach((old) => old.remove());
 			holder.append(img);
@@ -98,7 +98,7 @@
 		return card;
 	}
 
-	/* ---------- catégories ---------- */
+	/* ---------- categories ---------- */
 
 	function createCategory(name, category, ids) {
 		const section = el('section', 'category');
@@ -162,9 +162,9 @@
 		main.append(wrapper);
 	}
 
-	/* ---------- recherche ---------- */
+	/* ---------- search ---------- */
 
-	// masque les cartes qui ne contiennent pas tous les mots saisis, et les catégories vides
+	// hides cards that do not contain all the typed words, and empty categories
 	function applyFilter() {
 		const terms = normalize(search.value).split(/\s+/).filter(Boolean);
 		let visible = 0;
@@ -176,7 +176,7 @@
 			const cards = section.querySelectorAll('.card');
 			const shown = section.querySelectorAll('.card:not([hidden])').length;
 			section.hidden = terms.length > 0 && shown === 0;
-			// le panneau se redimensionne sur les cartes affichées
+			// the panel is resized to the displayed cards
 			section.style.setProperty('--count', String(Math.max(terms.length ? shown : cards.length, 1)));
 			section.querySelector('.category__count').textContent = terms.length ? `${shown}/${cards.length}` : String(cards.length);
 		});
@@ -190,7 +190,7 @@
 			applyFilter();
 			search.blur();
 		} else if (event.key === 'Enter') {
-			// ouvre le premier service affiché (Ctrl/Cmd + Entrée : nouvel onglet)
+			// opens the first displayed service (Ctrl/Cmd + Enter: new tab)
 			const first = main.querySelector('a.card:not([hidden])');
 			if (!first) return;
 			if (event.ctrlKey || event.metaKey) window.open(first.href, '_blank', 'noopener');
@@ -215,7 +215,7 @@
 		progress.textContent = state ? `Icônes ${done}/${total}` : '';
 	}
 
-	// interroge favicon.php pour chaque routeur, CONCURRENCY requêtes à la fois
+	// queries favicon.php for each router, CONCURRENCY requests at a time
 	async function fetchFavicons(ids, force) {
 		if (busy || !ids.length) return;
 		let next = 0;
@@ -252,7 +252,7 @@
 
 	if (DEBUG) console.log('routers', routers);
 	buildPage();
-	// recherche pré-remplie depuis l'URL (?q=...), utilisable comme moteur de recherche du navigateur
+	// search pre-filled from the URL (?q=...), usable as a browser search engine
 	const initialQuery = new URLSearchParams(window.location.search).get('q');
 	if (initialQuery) {
 		search.value = initialQuery;

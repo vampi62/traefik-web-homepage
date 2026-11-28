@@ -1,17 +1,17 @@
 <?php
 /**
- * Analyse d'une règle de routeur Traefik (syntaxes v2 et v3) pour construire le lien.
+ * Parsing of a Traefik router rule (v2 and v3 syntaxes) to build the link.
  *
- * Grammaire (&& est prioritaire sur ||, comme dans Traefik) :
+ * Grammar (&& takes precedence over ||, as in Traefik):
  *   expr   := and ( '||' and )*
  *   and    := unary ( '&&' unary )*
  *   unary  := '!' unary | '(' expr ')' | Matcher '(' arguments ')'
- * Les arguments sont entre `backquotes` ou "guillemets".
+ * Arguments are enclosed in `backquotes` or "double quotes".
  *
- * evaluate() renvoie les éléments d'URL de la première alternative satisfaite
- * (['host' => ?, 'path' => ?, 'query' => [...]]), ou null si la règle ne peut pas
- * correspondre au client : ClientIP non concernée, Header / Method autre que GET
- * (un clic de navigateur ne les produit pas), hôte non représentable (regex non littérale).
+ * evaluate() returns the URL elements of the first satisfied alternative
+ * (['host' => ?, 'path' => ?, 'query' => [...]]), or null if the rule cannot
+ * match the client: ClientIP not concerned, Header / Method other than GET
+ * (a browser click does not produce them), host not representable (non-literal regex).
  */
 class TraefikRule {
 
@@ -39,7 +39,7 @@ class TraefikRule {
 		return $parser->_eval($tree);
 	}
 
-	/* ---------- analyse ---------- */
+	/* ---------- parsing ---------- */
 
 	private function _parseOr(): array {
 		$children = [$this->_parseAnd()];
@@ -115,12 +115,12 @@ class TraefikRule {
 		$this->_pos += strspn($this->_rule, " \t\r\n", $this->_pos);
 	}
 
-	/* ---------- évaluation ---------- */
+	/* ---------- evaluation ---------- */
 
 	private function _eval(array $node): ?array {
 		switch ($node[0]) {
 			case 'or':
-				// première alternative satisfaite, en préférant une alternative qui donne un hôte
+				// first satisfied alternative, preferring one that yields a host
 				$fallback = null;
 				foreach ($node[1] as $child) {
 					$parts = $this->_eval($child);
@@ -141,8 +141,8 @@ class TraefikRule {
 				}
 				return $parts;
 			case 'not':
-				// seule une condition sur l'IP du client est vérifiable ; une autre négation
-				// (ex. !PathPrefix(`/api`)) ne change pas le lien
+				// only a condition on the client IP can be checked; any other negation
+				// (e.g. !PathPrefix(`/api`)) does not change the link
 				if ($node[1][0] === 'matcher' && strcasecmp($node[1][1], 'ClientIP') === 0) {
 					return $this->_eval($node[1]) === null ? [] : null;
 				}
@@ -158,7 +158,7 @@ class TraefikRule {
 			case 'host':
 			case 'hostsni':
 				if ($first === '*') {
-					return []; // HostSNI(`*`) : n'importe quel hôte
+					return []; // HostSNI(`*`): any host
 				}
 				return $first !== '' ? ['host' => $first] : null;
 			case 'hostregexp':
@@ -167,7 +167,7 @@ class TraefikRule {
 				return $host !== null ? ['host' => $host] : null;
 			case 'path':
 			case 'pathprefix':
-				// v2 : gabarits "/api/{id:[0-9]+}" -> on garde la partie fixe
+				// v2: templates "/api/{id:[0-9]+}" -> keep the fixed part
 				if (str_contains($first, '{')) {
 					$first = substr($first, 0, strrpos(substr($first, 0, strpos($first, '{')), '/') + 1);
 				}
@@ -176,7 +176,7 @@ class TraefikRule {
 				$path = self::_regexPrefix($first);
 				return $path !== null && str_starts_with($path, '/') ? ['path' => $path] : [];
 			case 'query':
-				// v3 : Query(`clé`, `valeur`) ou Query(`clé`) ; v2 : Query(`clé=valeur`)
+				// v3: Query(`key`, `value`) or Query(`key`); v2: Query(`key=value`)
 				if (count($args) >= 2) {
 					return ['query' => [rawurlencode($first) . '=' . rawurlencode((string) $args[1])]];
 				}
@@ -190,7 +190,7 @@ class TraefikRule {
 				return in_array('GET', array_map('strtoupper', $args), true) ? [] : null;
 			case 'alpn':
 				return [];
-			default: // Header, HeaderRegexp, Headers... : absents d'un clic de navigateur
+			default: // Header, HeaderRegexp, Headers...: absent from a browser click
 				return null;
 		}
 	}
@@ -207,7 +207,7 @@ class TraefikRule {
 		return $parts;
 	}
 
-	/** Valeur littérale d'une regex simple ("^app\.example\.com$", "^(true|yes)$" -> "true"), sinon null. */
+	/** Literal value of a simple regex ("^app\.example\.com$", "^(true|yes)$" -> "true"), otherwise null. */
 	private static function _regexLiteral(string $regex): ?string {
 		$regex = preg_replace('/^\^|\$$/', '', $regex);
 		if (preg_match('/^\((?:\?:)?([^()]*)\)$/', $regex, $m)) {
@@ -217,7 +217,7 @@ class TraefikRule {
 		return $complete && $literal !== '' ? $literal : null;
 	}
 
-	/** Partie fixe d'une regex de chemin ("^/api/v[0-9]+" -> "/api/"). */
+	/** Fixed part of a path regex ("^/api/v[0-9]+" -> "/api/"). */
 	private static function _regexPrefix(string $regex): ?string {
 		[$literal, $complete] = self::_literalPrefix(preg_replace('/^\^|\$$/', '', $regex));
 		if (!$complete) {
@@ -226,16 +226,16 @@ class TraefikRule {
 		return $literal !== '' ? $literal : null;
 	}
 
-	/** @return array{0:string, 1:bool} préfixe littéral et vrai si toute la regex est littérale */
+	/** @return array{0:string, 1:bool} literal prefix, and true if the whole regex is literal */
 	private static function _literalPrefix(string $regex): array {
 		$literal = '';
 		for ($i = 0, $length = strlen($regex); $i < $length; $i++) {
 			$char = $regex[$i];
 			if ($char === '\\' && isset($regex[$i + 1]) && !ctype_alnum($regex[$i + 1])) {
-				$literal .= $regex[++$i]; // métacaractère échappé : "\." -> "."
+				$literal .= $regex[++$i]; // escaped metacharacter: "\." -> "."
 			} elseif ($char === '\\' || strpbrk($char, '.[]{}()*+?|^$') !== false) {
 				if (strpbrk($char, '*?{') !== false) {
-					$literal = substr($literal, 0, -1); // le caractère précédent est optionnel
+					$literal = substr($literal, 0, -1); // the previous character is optional
 				}
 				return [$literal, false];
 			} else {
