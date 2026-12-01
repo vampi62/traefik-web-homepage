@@ -1,192 +1,678 @@
 <?php
+/**
+ * Lookup, download and caching of the favicon of a Traefik router.
+ *
+ * The displayed link is built from the Traefik rule, but the service may
+ * redirect (https://wg.example.fr -> /login), be served under a prefix,
+ * check the Host header, declare its icon only in a manifest, etc.
+ * The lookup therefore proceeds as follows:
+ *
+ *  1. Starting points, in order:
+ *       a. the backend server (URL provided by the Traefik API), sending the
+ *          same headers as Traefik (public Host, X-Forwarded-*): this avoids
+ *          authentication middlewares and IP restrictions;
+ *       b. the public URL (the page link), reached through Traefik itself
+ *          (CURLOPT_CONNECT_TO), exactly like the browser.
+ *  2. Redirects are followed manually: HTTP 3xx, <meta refresh> and simple
+ *     JavaScript redirects. A redirect to the public host is brought back to
+ *     the backend; a redirect to another domain (SSO portal...) is not
+ *     followed, so as not to pick up the portal's icon.
+ *  3. On the resulting page, candidates are tried in order of preference:
+ *     <link rel="icon"> (SVG first, then the most suitable size), apple-touch-icon,
+ *     web manifest icons, then favicon.ico / .svg / .png. A response is only
+ *     accepted if its content is really an image (signature detection:
+ *     SPAs often return their index.html with a 200).
+ *  4. The icon is saved in the cache folder (config "cacheDir", outside the
+ *     web root) with its real extension, then served by icon.php. If nothing
+ *     is found, a marker prevents restarting the lookup on every display
+ *     for MISS_TTL seconds (the refresh button forces the lookup).
+ */
 class FavIcon {
 
-	private $_url;
-	private $_routeName;
-	private $_debugModule = false;
-	private $_favIconServiceURL;
-	private $_favIconLink;
-	private $_logMessage = ["middleware" => array()];
+	const DEFAULT_CACHE_DIR = '/var/cache/webmenu';
+	const IMAGE_TYPES = [
+		'svg' => 'image/svg+xml', 'png' => 'image/png', 'ico' => 'image/x-icon', 'gif' => 'image/gif',
+		'jpg' => 'image/jpeg', 'webp' => 'image/webp', 'avif' => 'image/avif', 'bmp' => 'image/bmp',
+	];
+	const MISS_TTL = 86400;            // delay before retrying a router without a favicon
+	const TIME_BUDGET = 40;            // max seconds per router
+	const MAX_REQUESTS = 40;           // max HTTP requests per router
+	const MAX_REDIRECTS = 8;
+	const MAX_PAGE_SIZE = 3145728;     // 3 MB
+	const MAX_ICON_SIZE = 2097152;     // 2 MB
+	const USER_AGENT = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36';
+	const ACCEPT_PAGE = 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8';
+	const ACCEPT_IMAGE = 'image/avif,image/webp,image/svg+xml,image/*,*/*;q=0.8';
+	const ACCEPT_MANIFEST = 'application/manifest+json,application/json;q=0.9,*/*;q=0.8';
 
+	private static string $_cacheDir = self::DEFAULT_CACHE_DIR . '/';
 
-	// build object
-	public function __construct(string $url, string $internalUrlPath, string $routeName, bool $debugModule) {
-		if (strlen($internalUrlPath) > 0) {
-			$this->_url = $this->_mergeUrls($url, $internalUrlPath);
+	private string $_routerName;
+	private bool $_debug;
+	private string $_publicUrl;
+	private ?array $_public;           // public URL (displayed link), parsed
+	private ?array $_backend;          // backend server URL, parsed
+	private string $_pathPrefix;
+	private ?bool $_stripPrefix;       // true: the prefix is stripped before the backend, null: unknown
+	private bool $_passHostHeader;
+	private array $_connectTo = [];    // "host:port:traefik:port" to reach the public URL through Traefik
+	private array $_tried = [];
+	private int $_requests = 0;
+	private float $_deadline;
+
+	/**
+	 * @param array  $target      see Route::getFaviconTarget()
+	 * @param string $routerName  full router name (e.g. "jeedom@docker"), used as the cache key
+	 * @param string $traefikHost Traefik host reachable from this container (derived from apiUrl)
+	 */
+	public function __construct(array $target, string $routerName, string $traefikHost = '', bool $debug = false) {
+		$this->_routerName = $routerName;
+		$this->_debug = $debug;
+		$this->_publicUrl = (string) ($target['publicUrl'] ?? '');
+		$this->_public = self::_parse($this->_publicUrl);
+		$this->_backend = self::_parse((string) ($target['backendUrl'] ?? ''));
+		$this->_pathPrefix = (string) ($target['pathPrefix'] ?? '');
+		$this->_stripPrefix = array_key_exists('stripPrefix', $target) ? $target['stripPrefix'] : false;
+		$this->_passHostHeader = (bool) ($target['passHostHeader'] ?? true);
+		if ($this->_public !== null && $traefikHost !== '' && !str_contains($this->_public['host'], ':')) {
+			foreach ($target['entryPointPorts'] ?? [] as $publicPort => $traefikPort) {
+				$this->_connectTo[] = $this->_public['host'] . ':' . $publicPort . ':' . $traefikHost . ':' . $traefikPort;
+			}
 		}
-		else {
-			$this->_url = $url;
-		}
-		$this->_routeName = $routeName;
-		$this->_debugModule = $debugModule;
+		$this->_deadline = microtime(true) + self::TIME_BUDGET;
 	}
 
-	private function _getServiceContent($_url, $retry_remaining = 3) {
-		$httpSession = curl_init();
-		curl_setopt($httpSession, CURLOPT_URL, $_url);
-		curl_setopt($httpSession, CURLOPT_RETURNTRANSFER, true);
-		curl_setopt($httpSession, CURLOPT_FOLLOWLOCATION, true);
-		curl_setopt($httpSession, CURLOPT_SSL_VERIFYPEER, false);
-		curl_setopt($httpSession, CURLOPT_SSL_VERIFYHOST, false);
-		curl_setopt($httpSession, CURLOPT_MAXREDIRS, 10);
-		curl_setopt($httpSession, CURLOPT_TIMEOUT, 10);
-		$htmlContent = curl_exec($httpSession);
-		$this->_favIconServiceURL = curl_getinfo($httpSession, CURLINFO_EFFECTIVE_URL);
-		$httpCode = curl_getinfo($httpSession, CURLINFO_HTTP_CODE);
-		if ($this->_debugModule) {
-			file_put_contents('php://stderr', print_r($this->_routeName, true) . "\n");
-			file_put_contents('php://stderr', '_getServiceContent:' . print_r($_url, TRUE) . "\n");
-			file_put_contents('php://stderr', print_r($httpCode, TRUE) . "\n");
-			if (curl_errno($httpSession)) {
-				file_put_contents('php://stderr', print_r(curl_error($httpSession), TRUE) . "\n");
-			}
-		}
-		if (strpos($this->_favIconServiceURL, '/', strlen($this->_favIconServiceURL) - 1) !== false) {
-			$this->_favIconServiceURL = substr($this->_favIconServiceURL, 0, -1);
-		} else {
-			$this->_favIconServiceURL = substr($this->_favIconServiceURL, 0, strrpos($this->_favIconServiceURL, '/'));
-		}
-		if (preg_match('/<meta http-equiv="refresh" content="0; url=(.*)" \/>/', $htmlContent, $matches)) {
-			$_redirectUrl = '';
-			if (strpos($matches[1], 'http') === 0) {
-				$_redirectUrl = $matches[1];
-			} else {
-				$_redirectUrl = $this->_mergeUrls($this->_favIconServiceURL, $matches[1]);
-			}
-			if ($retry_remaining == 0) {
-				return $htmlContent;
-			}
-			$htmlContent = $this->_getServiceContent($_redirectUrl, $retry_remaining - 1);
-		}
-		elseif ($httpCode != 200 && $retry_remaining > 0) {
-			$htmlContent = $this->_getServiceContent($_url, $retry_remaining - 1);
-		}
-		return $htmlContent;
+	/* ------------------------------------------------------------------ */
+	/* Cache                                                              */
+	/* ------------------------------------------------------------------ */
+
+	public static function setCacheDir(string $dir): void {
+		self::$_cacheDir = rtrim($dir, '/') . '/';
 	}
 
-	private function _getPictureFavicon() {
-		//$this->_url // url construite du service
-		//$this->_favIconServiceURL // url réel du service (différent de $this->_url si redirection)
-		//$this->_favIconLink // url (relative ou absolue) du favicon
-		if ($this->_debugModule) {
-			file_put_contents('php://stderr', print_r($this->_routeName, true) . "\n");
-			file_put_contents('php://stderr', '_getPictureFavicon:' . print_r($this->_favIconServiceURL, TRUE) . "\n");
-			file_put_contents('php://stderr', print_r($this->_favIconLink, TRUE) . "\n");
-		}
-		$rules = array();
-		if ($this->_favIconLink !== null) {
-			// si le lien du favicon est relatif, on le transforme en absolu
-			if (strpos($this->_favIconLink, 'http') === 0) {
-				$rules[] = $this->_favIconLink;
+	public static function getCacheDir(): string {
+		return self::$_cacheDir;
+	}
+
+	/** Creates the cache folder if needed and checks that it is writable. */
+	public static function isCacheWritable(): bool {
+		$dir = rtrim(self::$_cacheDir, '/');
+		return (is_dir($dir) || @mkdir($dir, 0755, true)) && is_writable($dir);
+	}
+
+	public static function cacheKey(string $routerName): string {
+		return preg_replace('/[^A-Za-z0-9@._-]/', '_', $routerName);
+	}
+
+	/** Cached file of a router: ['file', 'ext', 'type', 'mtime', 'size'], or null. */
+	public static function findCached(string $routerName): ?array {
+		$key = self::cacheKey($routerName);
+		$best = null;
+		foreach (self::IMAGE_TYPES as $ext => $type) {
+			$file = self::$_cacheDir . $key . '-favicon.' . $ext;
+			if (is_file($file) && ($size = filesize($file)) > 0 && ($best === null || filemtime($file) >= $best['mtime'])) {
+				$best = ['file' => $file, 'ext' => $ext, 'type' => $type, 'mtime' => filemtime($file), 'size' => $size];
 			}
-			else {
-				$rules[] = $this->_mergeUrls($this->_favIconServiceURL, $this->_favIconLink);
-				$rules[] = $this->_mergeUrls($this->_url, $this->_favIconLink);
+		}
+		return $best;
+	}
+
+	/** URL of the cached icon (with ?v= to invalidate the browser cache), or null. */
+	public static function getCached(string $routerName): ?string {
+		$cached = self::findCached($routerName);
+		return $cached === null ? null : 'icon.php?n=' . rawurlencode($routerName) . '&v=' . $cached['mtime'];
+	}
+
+	/** True if a recent lookup found nothing (avoids restarting it on every display). */
+	public static function hasRecentMiss(string $routerName): bool {
+		$file = self::$_cacheDir . self::cacheKey($routerName) . '-favicon.miss';
+		return is_file($file) && time() - filemtime($file) < self::MISS_TTL;
+	}
+
+	/* ------------------------------------------------------------------ */
+	/* Lookup                                                             */
+	/* ------------------------------------------------------------------ */
+
+	/** Looks up the icon, caches it and returns its web path (null if not found). */
+	public function updateFavicon(): ?string {
+		$reachable = false;
+		foreach ($this->_startPoints() as [$startUrl, $viaBackend]) {
+			$this->_log('point de départ : ' . $startUrl . ($viaBackend ? ' (backend)' : ' (public)'));
+			$page = $this->_loadPage($startUrl, $viaBackend);
+			if ($page === null) {
+				continue;
+			}
+			$reachable = $reachable || $page['status'] < 500;
+			$icon = $this->_findIcon($page, $startUrl, $viaBackend);
+			if ($icon !== null) {
+				$this->_log('favicon retenu : ' . $icon['url'] . ' (' . $icon['ext'] . ')');
+				return $this->_store($icon);
 			}
 		}
-		$rules = array_merge($rules, array(
-			$this->_mergeUrls($this->_url, 'favicon.ico'),
-			$this->_mergeUrls($this->_url, 'favicon.png'),
-			$this->_mergeUrls($this->_url, 'favicon.svg'),
-			$this->_mergeUrls($this->_url, 'favicon.jpg'),
-			$this->_mergeUrls($this->_favIconServiceURL, 'favicon.ico'),
-			$this->_mergeUrls($this->_favIconServiceURL, 'favicon.png'),
-			$this->_mergeUrls($this->_favIconServiceURL, 'favicon.svg'),
-			$this->_mergeUrls($this->_favIconServiceURL, 'favicon.jpg')
-		));
-		$iconFound = false;
-		$extension = '';
-		$data = '';
-		foreach ($rules as $rule) {
-			$httpSession = curl_init();
-			curl_setopt($httpSession, CURLOPT_URL, $rule);
-			curl_setopt($httpSession, CURLOPT_RETURNTRANSFER, true);
-			curl_setopt($httpSession, CURLOPT_FOLLOWLOCATION, true);
-			curl_setopt($httpSession, CURLOPT_SSL_VERIFYPEER, false);
-			curl_setopt($httpSession, CURLOPT_SSL_VERIFYHOST, false);
-			curl_setopt($httpSession, CURLOPT_MAXREDIRS, 10);
-			curl_setopt($httpSession, CURLOPT_TIMEOUT, 10);
-			$data = curl_exec($httpSession);
-			$httpCode = curl_getinfo($httpSession, CURLINFO_HTTP_CODE);
-			if ($this->_debugModule) {
-				file_put_contents('php://stderr', print_r($this->_routeName, true) . "\n");
-				file_put_contents('php://stderr', print_r($rule, true) . "\n");
-				file_put_contents('php://stderr', print_r($httpCode, true) . "\n");
-				if (curl_errno($httpSession)) {
-					file_put_contents('php://stderr', print_r(curl_error($httpSession), true) . "\n");
+		$this->_log('aucun favicon trouvé');
+		if ($reachable) {
+			@touch(self::$_cacheDir . self::cacheKey($this->_routerName) . '-favicon.miss');
+		}
+		return null;
+	}
+
+	/** Ordered list of starting URLs: [url, viaBackend]. */
+	private function _startPoints(): array {
+		$points = [];
+		if ($this->_backend !== null) {
+			$origin = self::_origin($this->_backend);
+			// the backend receives the prefix unless a stripPrefix middleware removes it
+			if ($this->_pathPrefix !== '' && $this->_stripPrefix !== true) {
+				$points[] = [$origin . '/' . ltrim($this->_pathPrefix, '/'), true];
+			}
+			$points[] = [$origin . '/', true];
+		}
+		if ($this->_public !== null) {
+			$points[] = [$this->_publicUrl, false];
+		}
+		return $points;
+	}
+
+	/**
+	 * Loads the final HTML page from a URL, following redirects.
+	 * Returns null if the starting point is unreachable.
+	 */
+	private function _loadPage(string $url, bool $viaBackend): ?array {
+		$visited = [];
+		$previous = null;
+		$lastStatus = 0;
+		for ($hop = 0; $hop <= self::MAX_REDIRECTS && !isset($visited[$url]); $hop++) {
+			$visited[$url] = true;
+			$response = $this->_request($url, self::ACCEPT_PAGE, self::MAX_PAGE_SIZE);
+			if ($response['status'] === 0) {
+				// unreachable: give up at the start, otherwise keep the origin of the last response
+				return $previous === null ? null : self::_emptyPage($previous, $lastStatus);
+			}
+			$previous = $url;
+			$lastStatus = $response['status'];
+			if ($response['status'] >= 300 && $response['status'] < 400) {
+				$next = $response['location'] !== null ? $this->_followTarget($response['location'], $viaBackend) : null;
+				if ($next === null) {
+					// redirect to another domain (SSO...): stay on the service's origin
+					$this->_log('redirection non suivie : ' . ($response['location'] ?? '(vide)'));
+					return self::_emptyPage($url, $response['status']);
 				}
+				$url = $next;
+				continue;
 			}
-			$extension = curl_getinfo($httpSession, CURLINFO_CONTENT_TYPE);
-			if (strpos($extension, 'image/') === 0) {
-				// if extension is svg, we keep it as svg otherwise we keep it as ico
-				if ($extension == 'image/svg+xml') {
-					$extension = 'svg';
-				} else {
-					$extension = 'ico';
-				}
-				$iconFound = true;
-				break;
-			}
-		}
-		return array('iconFound' => $iconFound, 'extension' => $extension, 'data' => $data);
-	}
-
-	private function _mergeUrls($_base, $_relative) {
-		$parsedBase = rtrim($_base, '/');
-		$parsedRelative = ltrim($_relative, '/');
-		return $parsedBase . '/' . $parsedRelative;
-	}
-
-	public function updateFavicon() {
-		try {
-			$htmlContent = $this->_getServiceContent($this->_url);
-			file_put_contents('php://stderr', print_r("Raw content for " . $this->_routeName . ": " . $htmlContent . "\n", true));
-		}
-		catch (Exception $e) {
-			file_put_contents('php://stderr', print_r("Error fetching HTML content for " . $this->_routeName . ": " . $e->getMessage() . "\n", true));
-			return "cache/default-favicon.ico";
-		}
-		file_put_contents('php://stderr', print_r("HTML content length for " . $this->_routeName . ": " . strlen($htmlContent) . "\n", true));
-		if ($htmlContent && strlen($htmlContent) > 0) {
-			$doc = new DOMDocument();
-			@$doc->loadHTML($htmlContent);
-			$links = $doc->getElementsByTagName('link');
-			$selectedIcon = array();
-			
-			foreach ($links as $link) {
-				if (!$link->hasAttribute('rel')) {
+			$page = $this->_parseHtml(self::_isHtml($response) ? $response['body'] : '', $url);
+			$page['status'] = $response['status'];
+			// client-side redirect, only if the page declares no icon
+			if (!$page['icons'] && $page['manifest'] === null && $page['redirect'] !== null) {
+				$next = $this->_followTarget($page['redirect'], $viaBackend);
+				if ($next !== null) {
+					$this->_log('redirection côté client : ' . $page['redirect']);
+					$url = $next;
 					continue;
 				}
-				$rel = $link->getAttribute('rel');
-				
-				// Accepte les rel contenant "icon" (sauf "-icon" ou "icon-") ou "apple-touch-icon"
-				$isIcon = strpos($rel, 'icon') !== false && strpos($rel, '-icon') === false && strpos($rel, 'icon-') === false;
-				$isAppleTouchIcon = strpos($rel, 'apple-touch-icon') !== false;
-				
-				if ($isIcon || $isAppleTouchIcon) {
-					$size = 0;
-					if ($link->hasAttribute('sizes')) {
-						$sizes = $link->getAttribute('sizes');
-						// Parse sizes comme "32x32" ou "any"
-						if ($sizes !== 'any' && preg_match('/(\d+)x(\d+)/', $sizes, $matches)) {
-							$size = (int)$matches[1]; // On prend la largeur
-						}
-					}
-					if ($selectedIcon == null || $size > $selectedIcon['size']) {
-						$selectedIcon = array('size' => $size, 'href' => $link->getAttribute('href'));
-					}
+			}
+			return $page;
+		}
+		return self::_emptyPage($url, $lastStatus);
+	}
+
+	/** Tries the page's candidates in order of preference. */
+	private function _findIcon(array $page, string $startUrl, bool $viaBackend): ?array {
+		$groups = [
+			fn () => $page['icons'],
+			fn () => $page['manifest'] !== null ? $this->_manifestIcons($page['manifest'], $viaBackend) : [],
+			fn () => $this->_fallbacks($page['url'], $startUrl),
+		];
+		foreach ($groups as $group) {
+			foreach ($group() as $candidate) {
+				if ($this->_outOfBudget()) {
+					return null;
+				}
+				$icon = $this->_fetchIcon($candidate['url'], $viaBackend);
+				if ($icon !== null) {
+					return $icon;
 				}
 			}
-			file_put_contents('php://stderr', print_r("Selected icon for " . $this->_routeName . ": " . print_r($selectedIcon, true) . "\n", true));
-			if (!empty($selectedIcon)) {
-				$this->_favIconLink = $selectedIcon['href'];
+		}
+		return null;
+	}
+
+	/** Extracts icons, manifest and any redirect from an HTML page. */
+	private function _parseHtml(string $html, string $pageUrl): array {
+		$page = ['url' => $pageUrl, 'status' => 0, 'icons' => [], 'manifest' => null, 'redirect' => null];
+		if (trim($html) === '') {
+			return $page;
+		}
+		$base = $pageUrl;
+		$doc = self::_dom($html);
+		if ($doc !== null) {
+			foreach ($doc->getElementsByTagName('base') as $node) {
+				$href = self::_attr($node, 'href');
+				if ($href !== '') {
+					$base = self::_resolve($pageUrl, $href) ?? $pageUrl;
+					break;
+				}
+			}
+			foreach ($doc->getElementsByTagName('link') as $node) {
+				$rels = preg_split('/\s+/', strtolower(self::_attr($node, 'rel')), -1, PREG_SPLIT_NO_EMPTY);
+				$url = self::_resolve($base, self::_attr($node, 'href'));
+				if (!$rels || $url === null) {
+					continue;
+				}
+				if (in_array('manifest', $rels, true)) {
+					$page['manifest'] ??= $url;
+				} elseif (in_array('icon', $rels, true)) { // "icon", "shortcut icon"
+					$page['icons'][] = ['url' => $url, 'score' => self::_score(self::_attr($node, 'sizes'), self::_attr($node, 'type'), $url)];
+				} elseif (array_intersect(['apple-touch-icon', 'apple-touch-icon-precomposed'], $rels)) {
+					$page['icons'][] = ['url' => $url, 'score' => 70];
+				}
+				// "mask-icon" deliberately ignored: monochrome SVG, often invisible
+			}
+			foreach ($doc->getElementsByTagName('meta') as $node) {
+				if (strtolower(self::_attr($node, 'http-equiv')) === 'refresh'
+					&& preg_match('/url\s*=\s*([\'"]?)([^\'"]+)\1/i', self::_attr($node, 'content'), $m)) {
+					$page['redirect'] = self::_resolve($base, $m[2]);
+					break;
+				}
 			}
 		}
-		$_icon = $this->_getPictureFavicon();
-		if ($_icon['iconFound']) {
-			file_put_contents("cache/" . $this->_routeName . '-favicon.' . $_icon['extension'], $_icon['data']);
-			return "cache/" . $this->_routeName . '-favicon.' . $_icon['extension'];
+		if ($page['redirect'] === null && preg_match(
+			'/(?<![\w$.])(?:(?:window|document|top|self)\.)?location(?:\.href)?\s*=\s*([\'"])([^\'"]+)\1|(?<![\w$])location\.(?:replace|assign)\(\s*([\'"])([^\'"]+)\3\s*\)/i',
+			$html, $m)) {
+			$page['redirect'] = self::_resolve($base, ($m[2] ?? '') !== '' ? $m[2] : ($m[4] ?? ''));
 		}
-		return "cache/default-favicon.ico";
+		$page['icons'] = self::_sortCandidates($page['icons']);
+		return $page;
+	}
+
+	/** Icons declared in the web manifest (PWA). */
+	private function _manifestIcons(string $manifestUrl, bool $viaBackend): array {
+		$response = $this->_request($this->_iconTarget($manifestUrl, $viaBackend), self::ACCEPT_MANIFEST, self::MAX_PAGE_SIZE);
+		if ($response['status'] !== 200) {
+			return [];
+		}
+		$manifest = json_decode(preg_replace('/^\xEF\xBB\xBF/', '', $response['body']), true);
+		if (!is_array($manifest) || !is_array($manifest['icons'] ?? null)) {
+			return [];
+		}
+		$icons = [];
+		foreach ($manifest['icons'] as $icon) {
+			if (!is_array($icon) || !is_string($icon['src'] ?? null) || ($url = self::_resolve($manifestUrl, $icon['src'])) === null) {
+				continue;
+			}
+			$purposes = preg_split('/\s+/', strtolower(trim((string) ($icon['purpose'] ?? 'any'))), -1, PREG_SPLIT_NO_EMPTY) ?: ['any'];
+			if (in_array('any', $purposes, true)) {
+				$score = self::_score((string) ($icon['sizes'] ?? ''), (string) ($icon['type'] ?? ''), $url) - 15;
+			} elseif (in_array('maskable', $purposes, true)) {
+				$score = 45; // large margins, but better than nothing
+			} else {
+				continue;   // monochrome
+			}
+			$icons[] = ['url' => $url, 'score' => $score];
+		}
+		return self::_sortCandidates($icons);
+	}
+
+	/** Conventional locations: page folder, starting prefix, root. */
+	private function _fallbacks(string $pageUrl, string $startUrl): array {
+		$dirs = [];
+		$origins = [];
+		foreach ([$pageUrl => false, $startUrl => true] as $url => $isPrefix) {
+			$p = self::_parse($url);
+			if ($p === null) {
+				continue;
+			}
+			$path = $p['path'] ?? '/';
+			$dir = $isPrefix ? rtrim($path, '/') . '/' : substr($path, 0, strrpos($path, '/') + 1);
+			$origin = self::_origin($p);
+			$dirs[] = $origin . ($dir === '' ? '/' : $dir);
+			$dirs[] = $origin . '/';
+			$origins[] = $origin;
+		}
+		$candidates = [];
+		foreach (array_unique($dirs) as $dir) {
+			foreach (['favicon.ico', 'favicon.svg', 'favicon.png'] as $file) {
+				$candidates[] = ['url' => $dir . $file, 'score' => 0];
+			}
+		}
+		foreach (array_unique($origins) as $origin) {
+			$candidates[] = ['url' => $origin . '/apple-touch-icon.png', 'score' => 0];
+		}
+		return $candidates;
+	}
+
+	/** Downloads a candidate and checks that it really is an image. */
+	private function _fetchIcon(string $url, bool $viaBackend): ?array {
+		if (str_starts_with(strtolower($url), 'data:')) {
+			return self::_decodeDataUri($url);
+		}
+		$target = $this->_iconTarget($url, $viaBackend);
+		for ($hop = 0; $hop < 4; $hop++) {
+			if (isset($this->_tried[$target])) {
+				return null;
+			}
+			$this->_tried[$target] = true;
+			$response = $this->_request($target, self::ACCEPT_IMAGE, self::MAX_ICON_SIZE);
+			if ($response['status'] >= 300 && $response['status'] < 400 && $response['location'] !== null) {
+				$target = $this->_iconTarget($response['location'], $viaBackend);
+				continue;
+			}
+			if ($response['status'] < 200 || $response['status'] >= 300) {
+				return null;
+			}
+			$ext = self::_sniff($response['body']);
+			return $ext === null ? null : ['url' => $target, 'ext' => $ext, 'data' => $response['body']];
+		}
+		return null;
+	}
+
+	private function _store(array $icon): ?string {
+		$key = self::cacheKey($this->_routerName);
+		$file = self::$_cacheDir . $key . '-favicon.' . $icon['ext'];
+		$tmp = $file . '.' . getmypid() . '.tmp';
+		if (@file_put_contents($tmp, $icon['data']) === false || !@rename($tmp, $file)) {
+			@unlink($tmp);
+			error_log('[favicon ' . $this->_routerName . '] écriture impossible dans ' . self::$_cacheDir);
+			return null;
+		}
+		// a single icon per router: remove the old extensions and the failure marker
+		foreach (array_keys(self::IMAGE_TYPES) as $ext) {
+			if ($ext !== $icon['ext']) {
+				@unlink(self::$_cacheDir . $key . '-favicon.' . $ext);
+			}
+		}
+		@unlink(self::$_cacheDir . $key . '-favicon.miss');
+		clearstatcache();
+		return self::getCached($this->_routerName);
+	}
+
+	/* ------------------------------------------------------------------ */
+	/* HTTP                                                               */
+	/* ------------------------------------------------------------------ */
+
+	/** @return array{status:int, type:string, body:string, location:?string} */
+	private function _request(string $url, string $accept, int $maxSize): array {
+		$empty = ['status' => 0, 'type' => '', 'body' => '', 'location' => null];
+		$p = self::_parse($url);
+		if ($p === null || !in_array($p['scheme'], ['http', 'https'], true) || $this->_outOfBudget()) {
+			return $empty;
+		}
+		$this->_requests++;
+		$headers = ['Accept: ' . $accept, 'Accept-Language: fr-FR,fr;q=0.9,en;q=0.8'];
+		$connectTo = [];
+		if ($this->_backend !== null && $p['host'] === $this->_backend['host']) {
+			// direct request to the backend: send what Traefik would send
+			if ($this->_public !== null && $this->_passHostHeader) {
+				$host = self::_hostHeader($this->_public);
+				$headers[] = 'Host: ' . $host;
+				$headers[] = 'X-Forwarded-Host: ' . $host;
+				$headers[] = 'X-Forwarded-Proto: ' . $this->_public['scheme'];
+				$headers[] = 'X-Forwarded-Port: ' . $this->_public['port'];
+				if ($this->_stripPrefix === true && $this->_pathPrefix !== '') {
+					$headers[] = 'X-Forwarded-Prefix: ' . rtrim($this->_pathPrefix, '/');
+				}
+			}
+		} elseif ($this->_public !== null && $p['host'] === $this->_public['host']) {
+			$connectTo = $this->_connectTo;
+		}
+		[$response, $errno, $error] = $this->_exec($url, $headers, $connectTo, $maxSize);
+		if ($connectTo && in_array($errno, [CURLE_COULDNT_RESOLVE_HOST, CURLE_COULDNT_CONNECT], true)) {
+			// Traefik unreachable under this name: retry with normal DNS resolution
+			[$response, $errno, $error] = $this->_exec($url, $headers, [], $maxSize);
+		}
+		$this->_log(sprintf('%s -> %d %s%s%s', $url, $response['status'], $response['type'],
+			$response['location'] !== null ? ' => ' . $response['location'] : '', $errno ? ' [' . $error . ']' : ''));
+		return $response;
+	}
+
+	private function _exec(string $url, array $headers, array $connectTo, int $maxSize): array {
+		$body = '';
+		$options = [
+			CURLOPT_FOLLOWLOCATION => false, // redirects handled manually (see _followTarget)
+			CURLOPT_SSL_VERIFYPEER => false,
+			CURLOPT_SSL_VERIFYHOST => 0,
+			CURLOPT_CONNECTTIMEOUT => 4,
+			CURLOPT_TIMEOUT => 10,
+			CURLOPT_ENCODING => '',
+			CURLOPT_USERAGENT => self::USER_AGENT,
+			CURLOPT_HTTPHEADER => $headers,
+			CURLOPT_WRITEFUNCTION => static function ($handle, string $chunk) use (&$body, $maxSize): int {
+				$body .= $chunk;
+				return strlen($body) > $maxSize ? 0 : strlen($chunk); // 0 = abort the transfer
+			},
+		];
+		if (defined('CURLOPT_PROTOCOLS_STR')) {
+			$options[CURLOPT_PROTOCOLS_STR] = 'http,https';
+		} else {
+			$options[CURLOPT_PROTOCOLS] = CURLPROTO_HTTP | CURLPROTO_HTTPS;
+		}
+		if ($connectTo) {
+			$options[CURLOPT_CONNECT_TO] = $connectTo;
+		}
+		$handle = curl_init($url);
+		curl_setopt_array($handle, $options);
+		$ok = curl_exec($handle) !== false;
+		$redirect = curl_getinfo($handle, CURLINFO_REDIRECT_URL);
+		return [[
+			'status' => $ok ? (int) curl_getinfo($handle, CURLINFO_RESPONSE_CODE) : 0,
+			'type' => strtolower((string) curl_getinfo($handle, CURLINFO_CONTENT_TYPE)),
+			'body' => $ok ? $body : '',
+			'location' => is_string($redirect) && $redirect !== '' ? $redirect : null,
+		], curl_errno($handle), curl_error($handle)];
+	}
+
+	private function _outOfBudget(): bool {
+		return $this->_requests >= self::MAX_REQUESTS || microtime(true) > $this->_deadline;
+	}
+
+	/* ------------------------------------------------------------------ */
+	/* URL                                                                */
+	/* ------------------------------------------------------------------ */
+
+	/** Next URL to load for a page redirect, or null if it leaves the service. */
+	private function _followTarget(string $url, bool $viaBackend): ?string {
+		$p = self::_parse($url);
+		if ($p === null || !in_array($p['scheme'], ['http', 'https'], true)) {
+			return null;
+		}
+		if ($viaBackend) {
+			return $this->_toBackend($url);
+		}
+		return $this->_public !== null && $p['host'] === $this->_public['host'] ? $url : null;
+	}
+
+	/** URL to download for an icon (an icon on an external CDN is still allowed). */
+	private function _iconTarget(string $url, bool $viaBackend): string {
+		return $viaBackend ? ($this->_toBackend($url) ?? $url) : $url;
+	}
+
+	/**
+	 * Brings a URL back to the backend: a public-host URL is rewritten to the
+	 * backend (removing the prefix if Traefik strips it). Null for any other host.
+	 */
+	private function _toBackend(string $url): ?string {
+		$p = self::_parse($url);
+		if ($p === null || $this->_backend === null) {
+			return null;
+		}
+		if ($p['host'] === $this->_backend['host']) {
+			return $url;
+		}
+		if ($this->_public === null || $p['host'] !== $this->_public['host']) {
+			return null;
+		}
+		$path = $p['path'] ?? '/';
+		$prefix = rtrim($this->_pathPrefix, '/');
+		if ($this->_stripPrefix === true && $prefix !== '' && ($path === $prefix || str_starts_with($path, $prefix . '/'))) {
+			$path = substr($path, strlen($prefix)) ?: '/';
+		}
+		return self::_origin($this->_backend) . $path . (isset($p['query']) ? '?' . $p['query'] : '');
+	}
+
+	private static function _parse(string $url): ?array {
+		$p = $url === '' ? false : parse_url($url);
+		if (!is_array($p) || empty($p['host']) || empty($p['scheme'])) {
+			return null;
+		}
+		$p['scheme'] = strtolower($p['scheme']);
+		$p['host'] = strtolower($p['host']);
+		$p['port'] = (int) ($p['port'] ?? ($p['scheme'] === 'https' ? 443 : 80));
+		return $p;
+	}
+
+	private static function _hostHeader(array $p): string {
+		$default = $p['scheme'] === 'https' ? 443 : 80;
+		return $p['host'] . ($p['port'] !== $default ? ':' . $p['port'] : '');
+	}
+
+	private static function _origin(array $p): string {
+		return $p['scheme'] . '://' . self::_hostHeader($p);
+	}
+
+	/** Resolution of a relative reference (RFC 3986), limited to http(s) and data:. */
+	private static function _resolve(string $base, string $ref): ?string {
+		$ref = trim($ref);
+		if ($ref === '' || str_starts_with($ref, '#')) {
+			return null;
+		}
+		if (preg_match('/^([a-z][a-z0-9+.-]*):/i', $ref, $m)) {
+			return in_array(strtolower($m[1]), ['http', 'https', 'data'], true) ? $ref : null;
+		}
+		$b = self::_parse($base);
+		if ($b === null) {
+			return null;
+		}
+		if (str_starts_with($ref, '//')) {
+			return $b['scheme'] . ':' . $ref;
+		}
+		$ref = explode('#', $ref, 2)[0];
+		$origin = self::_origin($b);
+		$basePath = $b['path'] ?? '/';
+		if (str_starts_with($ref, '?')) {
+			return $origin . $basePath . $ref;
+		}
+		[$path, $query] = array_pad(explode('?', $ref, 2), 2, null);
+		if (!str_starts_with($path, '/')) {
+			$path = substr($basePath, 0, strrpos($basePath, '/') + 1) . $path;
+		}
+		return $origin . self::_removeDotSegments($path) . ($query !== null ? '?' . $query : '');
+	}
+
+	private static function _removeDotSegments(string $path): string {
+		$out = [];
+		foreach (explode('/', $path) as $segment) {
+			if ($segment === '..') {
+				if (count($out) > 1) {
+					array_pop($out);
+				}
+			} elseif ($segment !== '.') {
+				$out[] = $segment;
+			}
+		}
+		if (str_ends_with($path, '/.') || str_ends_with($path, '/..')) {
+			$out[] = '';
+		}
+		$result = implode('/', $out);
+		return str_starts_with($result, '/') ? $result : '/' . $result;
+	}
+
+	/* ------------------------------------------------------------------ */
+	/* Content                                                            */
+	/* ------------------------------------------------------------------ */
+
+	/** Candidate score: SVG > PNG 48-256 px > icon without size > small icons. */
+	private static function _score(string $sizes, string $type, string $url): int {
+		$sizes = strtolower(trim($sizes));
+		$path = strtolower((string) parse_url($url, PHP_URL_PATH));
+		if (str_contains(strtolower($type), 'svg') || str_ends_with($path, '.svg')
+			|| str_starts_with(strtolower($url), 'data:image/svg') || $sizes === 'any') {
+			return 100;
+		}
+		$size = preg_match_all('/(\d+)x\d+/', $sizes, $m) ? max(array_map('intval', $m[1])) : 0;
+		if ($size === 0) {
+			return 80;
+		}
+		if ($size >= 48) {
+			return 95 - min(10, intdiv(abs($size - 128), 32));
+		}
+		return $size >= 32 ? 85 : 60;
+	}
+
+	private static function _sortCandidates(array $candidates): array {
+		usort($candidates, fn ($a, $b) => $b['score'] <=> $a['score']); // stable sort: document order breaks ties
+		return $candidates;
+	}
+
+	/** Image type from the content signature (independent of the announced Content-Type). */
+	private static function _sniff(string $data): ?string {
+		if (strlen($data) < 4) {
+			return null;
+		}
+		foreach (["\x89PNG\r\n\x1a\n" => 'png', "\x00\x00\x01\x00" => 'ico', "\x00\x00\x02\x00" => 'ico',
+			'GIF87a' => 'gif', 'GIF89a' => 'gif', "\xFF\xD8\xFF" => 'jpg'] as $magic => $ext) {
+			if (str_starts_with($data, (string) $magic)) {
+				return $ext;
+			}
+		}
+		if (str_starts_with($data, 'RIFF') && substr($data, 8, 4) === 'WEBP') {
+			return 'webp';
+		}
+		if (substr($data, 4, 4) === 'ftyp' && in_array(substr($data, 8, 4), ['avif', 'avis'], true)) {
+			return 'avif';
+		}
+		if (str_starts_with($data, 'BM') && strlen($data) > 26 && unpack('V', substr($data, 2, 4))[1] === strlen($data)) {
+			return 'bmp';
+		}
+		$head = strtolower(substr(ltrim(preg_replace('/^\xEF\xBB\xBF/', '', substr($data, 0, 4096))), 0, 4096));
+		if (str_contains($head, '<svg') && !str_contains($head, '<html')) {
+			return 'svg';
+		}
+		return null;
+	}
+
+	private static function _decodeDataUri(string $uri): ?array {
+		if (!preg_match('/^data:([^,]*),(.*)$/is', $uri, $m)) {
+			return null;
+		}
+		$data = str_ends_with(strtolower($m[1]), ';base64') ? base64_decode(preg_replace('/\s+/', '', $m[2]), true) : rawurldecode($m[2]);
+		if (!is_string($data) || $data === '' || strlen($data) > self::MAX_ICON_SIZE || ($ext = self::_sniff($data)) === null) {
+			return null;
+		}
+		return ['url' => 'data:' . $m[1], 'ext' => $ext, 'data' => $data];
+	}
+
+	private static function _isHtml(array $response): bool {
+		return str_contains($response['type'], 'html')
+			|| ($response['type'] === '' && preg_match('/^\s*</', $response['body']) === 1);
+	}
+
+	private static function _emptyPage(string $url, int $status): array {
+		return ['url' => $url, 'status' => $status, 'icons' => [], 'manifest' => null, 'redirect' => null];
+	}
+
+	/** Native HTML5 parser (PHP >= 8.4) if available, otherwise DOMDocument. */
+	private static function _dom(string $html): ?object {
+		if (class_exists('Dom\HTMLDocument')) {
+			try {
+				return @\Dom\HTMLDocument::createFromString($html, LIBXML_NOERROR);
+			} catch (\Throwable) {
+			}
+		}
+		$doc = new DOMDocument();
+		$previous = libxml_use_internal_errors(true);
+		$loaded = $doc->loadHTML('<?xml encoding="UTF-8">' . $html, LIBXML_NOERROR | LIBXML_NONET);
+		libxml_clear_errors();
+		libxml_use_internal_errors($previous);
+		return $loaded ? $doc : null;
+	}
+
+	private static function _attr(object $node, string $name): string {
+		return trim((string) $node->getAttribute($name));
+	}
+
+	private function _log(string $message): void {
+		if ($this->_debug) {
+			error_log('[favicon ' . $this->_routerName . '] ' . $message);
+		}
 	}
 }
