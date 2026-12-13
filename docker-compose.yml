@@ -1,5 +1,5 @@
-# Example deployment: the repository's html/ folder is copied to /opt/webmenu/site
-# and this docker/ folder to /opt/webmenu/docker.
+# Example deployment: the repository's html/ folder is copied to ./html
+# and this docker/ folder to ./docker.
 
 x-logging: &logging
   driver: json-file
@@ -18,8 +18,8 @@ services:
     cap_drop: [ALL]
     tmpfs: [/var/run/apache2]
     volumes:
-      - /opt/webmenu/site:/var/www/html:ro
-      - /opt/webmenu/docker/remoteip.conf:/etc/apache2/conf-enabled/remoteip.conf:ro
+      - ./html:/var/www/html:ro
+      - ./docker/remoteip.conf:/etc/apache2/conf-enabled/remoteip.conf:ro
       - webmenu_cache:/var/cache/webmenu
     labels:
       - "traefik.enable=true"

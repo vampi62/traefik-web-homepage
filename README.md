@@ -222,10 +222,10 @@ The container runs with a read-only file system, no capabilities, and the site m
 
 ### Docker Compose
 
-A complete example is provided in [docker/docker-compose.yml](docker/docker-compose.yml): copy the `html` folder to `/opt/webmenu/site`, the `docker` folder to `/opt/webmenu/docker`, replace `example.com` with your domain, then:
+A complete example is provided in [docker/docker-compose.yml](docker/docker-compose.yml): copy the `html` folder to `./html`, the `docker` folder to `./docker`, replace `example.com` with your domain, then:
 
 ```bash
-docker compose -f /opt/webmenu/docker/docker-compose.yml up -d
+docker compose -f ./docker/docker-compose.yml up -d
 ```
 
 ### Docker run
